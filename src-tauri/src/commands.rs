@@ -1,0 +1,557 @@
+//! Commands the interface calls (src/api/commands.ts). Errors are Russian sentences shown to the user as is.
+
+use crate::book::{self, Env, Format, UnitKind, WriteOptions, lang, tagged};
+use crate::llm::{self, Endpoint, ProbeResult};
+use crate::pipeline::{Jobs, text::plain};
+use crate::project::*;
+use crate::store::Store;
+use serde::Serialize;
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::sync::Arc;
+use tauri::{AppHandle, Manager, State};
+use tauri_plugin_fs::{FilePath, FsExt, OpenOptions};
+
+pub struct AppState {
+  pub store: Arc<Store>,
+  pub jobs: Arc<Jobs>,
+}
+
+type Res<T> = Result<T, String>;
+
+// ---------------------------------------------------------------- settings and servers
+
+#[tauri::command]
+pub fn settings_get(state: State<AppState>) -> Settings {
+  state.store.settings()
+}
+
+#[tauri::command]
+pub fn settings_save(state: State<AppState>, settings: Settings) -> Res<Settings> {
+  for e in &settings.endpoints {
+    if !(e.url.starts_with("http://") || e.url.starts_with("https://")) {
+      return Err(format!("Адрес сервера «{}» должен начинаться с http:// или https://", e.name));
+    }
+    if e.context_size < 2048 {
+      return Err(format!("У сервера «{}» слишком маленький контекст: нужно хотя бы 2048 токенов (лучше 16 000 и больше)", e.name));
+    }
+  }
+  state.store.save_settings(&settings).map_err(|e| format!("Не удалось сохранить настройки: {e}"))?;
+  Ok(settings)
+}
+
+#[tauri::command]
+pub async fn llm_probe(endpoint: Endpoint) -> ProbeResult {
+  llm::probe(&endpoint).await
+}
+
+// ---------------------------------------------------------------- importing a book
+
+/// The file's name from a path or an Android content:// URI ("…/document/primary%3ADownload%2Fbook.epub").
+fn file_name_of(path: &str, format: Format) -> String {
+  let decoded = percent_decode(path);
+  let last = decoded.rsplit(['/', '\\', ':']).next().unwrap_or("").trim().to_string();
+  let ext = format.extension();
+  if last.to_lowercase().ends_with(&format!(".{}", ext.rsplit('.').next().unwrap_or(ext))) {
+    last
+  } else {
+    format!("book.{ext}")
+  }
+}
+
+fn percent_decode(s: &str) -> String {
+  let bytes = s.as_bytes();
+  let mut out = Vec::with_capacity(bytes.len());
+  let mut i = 0;
+  while i < bytes.len() {
+    if bytes[i] == b'%'
+      && i + 2 < bytes.len()
+      && let Ok(b) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+    {
+      out.push(b);
+      i += 3;
+      continue;
+    }
+    out.push(bytes[i]);
+    i += 1;
+  }
+  String::from_utf8_lossy(&out).into_owned()
+}
+
+fn new_id() -> String {
+  use std::hash::{BuildHasher, Hasher};
+  let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+  h.write_u64(now_ms());
+  format!("{:x}{:06x}", now_ms(), h.finish() & 0xFF_FFFF)
+}
+
+fn env(app: &AppHandle, settings: &Settings) -> Env {
+  let pdfium = app.path().resource_dir().ok().map(|d| d.join(if cfg!(windows) { "pdfium.dll" } else { "libpdfium.so" })).filter(|p| p.is_file());
+  let font_dirs = if settings.font_dir.trim().is_empty() { Vec::new() } else { vec![PathBuf::from(settings.font_dir.trim())] };
+  Env { pdfium, font_dirs }
+}
+
+fn read_file(app: &AppHandle, path: &str) -> Res<Vec<u8>> {
+  let fp = FilePath::from_str(path).unwrap();
+  app.fs().read(fp).map_err(|e| format!("Не удалось прочитать файл: {e}"))
+}
+
+fn write_file(app: &AppHandle, path: &str, bytes: &[u8]) -> Res<()> {
+  let fp = FilePath::from_str(path).unwrap();
+  let mut opts = OpenOptions::new();
+  opts.write(true).create(true).truncate(true);
+  let mut f = app.fs().open(fp, opts).map_err(|e| format!("Не удалось записать файл: {e}"))?;
+  f.write_all(bytes).map_err(|e| format!("Не удалось записать файл: {e}"))?;
+  f.flush().map_err(|e| format!("Не удалось записать файл: {e}"))
+}
+
+fn count_words(units: &[book::Unit]) -> u64 {
+  units.iter().map(|u| plain(&u.text).split_whitespace().count() as u64).sum()
+}
+
+#[tauri::command]
+pub async fn project_import(app: AppHandle, state: State<'_, AppState>, path: String) -> Res<ProjectSummary> {
+  let store = state.store.clone();
+  let settings = store.settings();
+  let env = env(&app, &settings);
+  let app2 = app.clone();
+  let path2 = path.clone();
+  let (bytes, parsed) = tauri::async_runtime::spawn_blocking(move || -> Res<(Vec<u8>, book::Parsed)> {
+    let bytes = read_file(&app2, &path2)?;
+    let parsed = book::parse(&bytes, &env).map_err(|e| match e.as_str() {
+      "unknown-format" => "Формат файла не распознан. Поддерживаются EPUB, FB2 (и FB2 в zip) и PDF.".to_string(),
+      _ => e,
+    })?;
+    Ok((bytes, parsed))
+  })
+  .await
+  .map_err(|e| e.to_string())??;
+  if parsed.units.is_empty() {
+    return Err("В книге не найден текст для перевода.".into());
+  }
+  let sample: String = parsed
+    .units
+    .iter()
+    .filter(|u| u.kind == UnitKind::Paragraph)
+    .map(|u| plain(&u.text))
+    .take(400)
+    .collect::<Vec<_>>()
+    .join(" ");
+  let detected = lang::detect(&sample);
+  let declared = parsed.language.as_deref().map(lang::normalize).filter(|l| !l.is_empty());
+  let source_lang = detected.clone().or(declared.clone()).unwrap_or_else(|| "en".into());
+  let mut target_lang = lang::normalize(&settings.target_lang);
+  if target_lang == source_lang {
+    target_lang = if source_lang == "en" { "ru".into() } else { "en".into() };
+  }
+  let file_name = file_name_of(&path, parsed.format);
+  let title = parsed.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| {
+    let ext = format!(".{}", parsed.format.extension());
+    file_name.strip_suffix(&ext).unwrap_or(&file_name).to_string()
+  });
+  let now = now_ms();
+  let meta = ProjectMeta {
+    id: new_id(),
+    title,
+    authors: parsed.authors.clone(),
+    format: parsed.format,
+    file_name,
+    created_at: now,
+    updated_at: now,
+    options: ProjectOptions::new(source_lang, target_lang),
+    status: JobStatus::Idle,
+    error: None,
+    stages: StageKey::ALL.iter().map(|&key| StageInfo { key, state: StageState::Pending, done: 0, total: 0 }).collect(),
+    warnings: parsed.warnings.clone(),
+    declared_lang: declared,
+    detected_lang: detected,
+    units: parsed.units.len() as u32,
+    words: count_words(&parsed.units),
+    translated: 0,
+  };
+  let book = BookUnits { chapters: parsed.chapters, units: parsed.units };
+  let work = Work { units: vec![UnitWork::default(); book.units.len()] };
+  store.create(&meta, &bytes, &book, &work, &Bible::default()).map_err(|e| format!("Не удалось сохранить книгу: {e}"))?;
+  let entry = LogEntry {
+    time: now,
+    level: "info".into(),
+    text: format!(
+      "Книга добавлена: {} фрагментов, {} слов, {} глав; {} → {}",
+      meta.units,
+      meta.words,
+      book.chapters.len(),
+      lang::name_ru(&meta.options.source_lang),
+      lang::name_ru(&meta.options.target_lang)
+    ),
+  };
+  store.log(&meta.id, &entry);
+  Ok(ProjectSummary::from(&meta))
+}
+
+// ---------------------------------------------------------------- reading projects
+
+/// The freshest state: the running job's memory, else the files.
+fn load_meta(state: &AppState, id: &str) -> Res<ProjectMeta> {
+  match state.jobs.ctx(id) {
+    Some(ctx) => Ok(ctx.state.lock().unwrap().meta.clone()),
+    None => state.store.meta(id),
+  }
+}
+
+fn load_work(state: &AppState, id: &str, units: usize) -> Res<Work> {
+  let mut w = match state.jobs.ctx(id) {
+    Some(ctx) => ctx.state.lock().unwrap().work.clone(),
+    None => state.store.work(id)?,
+  };
+  w.units.resize_with(units, UnitWork::default);
+  Ok(w)
+}
+
+#[tauri::command]
+pub fn project_list(state: State<AppState>) -> Vec<ProjectSummary> {
+  state
+    .store
+    .list()
+    .into_iter()
+    .map(|m| match state.jobs.ctx(&m.id) {
+      Some(ctx) => ProjectSummary::from(&ctx.state.lock().unwrap().meta),
+      None => ProjectSummary::from(&m),
+    })
+    .collect()
+}
+
+fn view(state: &AppState, id: &str) -> Res<ProjectView> {
+  let meta = load_meta(state, id)?;
+  let book = state.store.book(id)?;
+  let work = load_work(state, id, book.units.len())?;
+  let mut chapters: Vec<ChapterInfo> = book
+    .chapters
+    .iter()
+    .enumerate()
+    .map(|(i, c)| ChapterInfo { index: i as u32, title: c.title.clone(), units: 0, translated: 0, issues: 0 })
+    .collect();
+  for (u, w) in book.units.iter().zip(&work.units) {
+    if let Some(c) = chapters.get_mut(u.chapter as usize) {
+      c.units += 1;
+      c.translated += w.text.is_some() as u32;
+      c.issues += w.open_issues() as u32;
+    }
+  }
+  Ok(ProjectView {
+    summary: ProjectSummary::from(&meta),
+    options: meta.options.clone(),
+    stages: StageKey::ALL
+      .iter()
+      .map(|&k| {
+        let mut s = meta.stage(k).cloned().unwrap_or(StageInfo { key: k, state: StageState::Pending, done: 0, total: 0 });
+        if !meta.enabled(k) && s.state != StageState::Done {
+          s.state = StageState::Skipped;
+        }
+        s
+      })
+      .collect(),
+    chapters,
+    warnings: meta.warnings.clone(),
+    declared_lang: meta.declared_lang.clone(),
+    detected_lang: meta.detected_lang.clone(),
+  })
+}
+
+#[tauri::command]
+pub fn project_get(state: State<AppState>, id: String) -> Res<ProjectView> {
+  view(&state, &id)
+}
+
+#[tauri::command]
+pub fn project_set_options(state: State<AppState>, id: String, options: ProjectOptions) -> Res<ProjectView> {
+  let mut options = options;
+  options.source_lang = lang::normalize(&options.source_lang);
+  options.target_lang = lang::normalize(&options.target_lang);
+  options.chunk_tokens = options.chunk_tokens.clamp(300, 4000);
+  if options.source_lang == options.target_lang {
+    return Err("Язык оригинала и язык перевода совпадают.".into());
+  }
+  match state.jobs.ctx(&id) {
+    Some(ctx) => {
+      {
+        let mut st = ctx.state.lock().unwrap();
+        let old = &st.meta.options;
+        if old.source_lang != options.source_lang || old.target_lang != options.target_lang {
+          return Err("Языки нельзя менять во время перевода — сначала поставьте паузу.".into());
+        }
+        st.meta.options = options;
+      }
+      ctx.save(true);
+    }
+    None => {
+      let mut meta = state.store.meta(&id)?;
+      let languages_changed = meta.options.source_lang != options.source_lang || meta.options.target_lang != options.target_lang;
+      meta.options = options;
+      if languages_changed {
+        // What was made for the other language pair no longer fits.
+        let started = meta.stages.iter().any(|s| s.done > 0 || s.state == StageState::Done);
+        if started {
+          meta.warnings.retain(|w| !w.starts_with("Языки изменены"));
+          meta.warnings.push("Языки изменены после начала работы: уже переведённое стоит перевести заново («Текст» → «Перевести заново»).".into());
+        }
+      }
+      meta.updated_at = now_ms();
+      state.store.save_meta(&meta)?;
+    }
+  }
+  view(&state, &id)
+}
+
+#[tauri::command]
+pub async fn project_delete(state: State<'_, AppState>, id: String) -> Res<()> {
+  if state.jobs.pause(&id) {
+    // The job writes its files once more as it stops; the folder goes after that.
+    for _ in 0..40 {
+      if !state.jobs.is_running(&id) {
+        break;
+      }
+      tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+  }
+  state.store.delete(&id).map_err(|e| format!("Не удалось удалить книгу: {e}"))
+}
+
+fn unit_view(u: &book::Unit, w: &UnitWork) -> UnitView {
+  UnitView {
+    id: u.id,
+    chapter: u.chapter,
+    kind: u.kind,
+    source: u.text.clone(),
+    translation: w.text.clone(),
+    status: w.status,
+    issues: w.issues.clone(),
+    locked: w.locked,
+  }
+}
+
+#[tauri::command]
+pub fn project_units(state: State<AppState>, id: String, chapter: u32) -> Res<Vec<UnitView>> {
+  let book = state.store.book(&id)?;
+  let work = load_work(&state, &id, book.units.len())?;
+  Ok(book.units.iter().zip(&work.units).filter(|(u, _)| u.chapter == chapter).map(|(u, w)| unit_view(u, w)).collect())
+}
+
+/// Changes units in the running job's memory or in the files.
+fn edit_work<T>(state: &AppState, id: &str, f: impl FnOnce(&mut Work) -> T) -> Res<T> {
+  if let Some(ctx) = state.jobs.ctx(id) {
+    let r = ctx.with_work(f);
+    ctx.save(true);
+    return Ok(r);
+  }
+  let book = state.store.book(id)?;
+  let mut work = state.store.work(id)?;
+  work.units.resize_with(book.units.len(), UnitWork::default);
+  let r = f(&mut work);
+  state.store.save_work(id, &work)?;
+  let mut meta = state.store.meta(id)?;
+  meta.translated = work.units.iter().filter(|u| u.text.is_some()).count() as u32;
+  meta.updated_at = now_ms();
+  if meta.status == JobStatus::Done {
+    // Something changed after the end: the stages will look at it again on the next run.
+    meta.status = JobStatus::Paused;
+  }
+  state.store.save_meta(&meta)?;
+  Ok(r)
+}
+
+#[tauri::command]
+pub fn unit_save(state: State<AppState>, id: String, unit_id: u32, translation: Option<String>, locked: bool) -> Res<UnitView> {
+  let book = state.store.book(&id)?;
+  let unit = book.units.get(unit_id as usize).ok_or("Фрагмент не найден")?.clone();
+  if let Some(t) = &translation
+    && let Err(e) = tagged::check(&unit.text, t)
+  {
+    return Err(format!("Разметка повреждена: {e}. Теги вида <i1>…</i1> должны остаться как в оригинале."));
+  }
+  let w = edit_work(&state, &id, |work| {
+    let w = &mut work.units[unit_id as usize];
+    let was_locked = w.locked;
+    if let Some(t) = translation {
+      w.text = Some(tagged::collapse_space(t.trim()));
+    }
+    if locked {
+      w.status = UnitStatus::Edited;
+    } else if was_locked || w.status == UnitStatus::Edited {
+      // Back into the pipeline: the next run reviews and edits this text like any other.
+      w.status = if w.text.is_some() { UnitStatus::Draft } else { UnitStatus::Pending };
+      w.reviewed = false;
+      w.polished = false;
+      w.checked = false;
+    }
+    w.locked = locked;
+    w.clone()
+  })?;
+  if !locked && !state.jobs.is_running(&id) {
+    let mut meta = state.store.meta(&id)?;
+    if meta.status == JobStatus::Done {
+      meta.status = JobStatus::Paused;
+      state.store.save_meta(&meta)?;
+    }
+  }
+  Ok(unit_view(&unit, &w))
+}
+
+#[tauri::command]
+pub fn units_redo(state: State<AppState>, id: String, unit_ids: Vec<u32>) -> Res<()> {
+  edit_work(&state, &id, |work| {
+    for uid in unit_ids {
+      if let Some(w) = work.units.get_mut(uid as usize) {
+        w.reset();
+      }
+    }
+  })?;
+  if !state.jobs.is_running(&id) {
+    let mut meta = state.store.meta(&id)?;
+    for s in meta.stages.iter_mut() {
+      if matches!(s.key, StageKey::Translate | StageKey::Review | StageKey::Polish | StageKey::Final) && s.state == StageState::Done {
+        s.state = StageState::Pending;
+      }
+    }
+    if meta.status == JobStatus::Done {
+      meta.status = JobStatus::Paused;
+    }
+    state.store.save_meta(&meta)?;
+  }
+  Ok(())
+}
+
+#[tauri::command]
+pub fn bible_get(state: State<AppState>, id: String) -> Res<Bible> {
+  match state.jobs.ctx(&id) {
+    Some(ctx) => Ok(ctx.state.lock().unwrap().bible.clone()),
+    None => Ok(state.store.bible(&id).unwrap_or_default()),
+  }
+}
+
+#[tauri::command]
+pub fn bible_save(state: State<AppState>, id: String, bible: Bible) -> Res<Bible> {
+  let mut bible = bible;
+  for (i, g) in bible.glossary.iter_mut().enumerate() {
+    if g.id.trim().is_empty() {
+      g.id = format!("u{}-{i}", now_ms());
+    }
+    g.source = g.source.trim().to_string();
+    g.target = g.target.trim().to_string();
+  }
+  bible.glossary.retain(|g| !g.source.is_empty());
+  match state.jobs.ctx(&id) {
+    Some(ctx) => {
+      ctx.with_bible(|b| {
+        // The interface doesn't know the analysis notes: they stay.
+        let narrator = std::mem::take(&mut b.narrator);
+        *b = bible.clone();
+        if b.narrator.is_empty() {
+          b.narrator = narrator;
+        }
+      });
+      ctx.save(true);
+    }
+    None => {
+      if bible.narrator.is_empty() {
+        bible.narrator = state.store.bible(&id).map(|b| b.narrator).unwrap_or_default();
+      }
+      state.store.save_bible(&id, &bible).map_err(|e| format!("Не удалось сохранить глоссарий: {e}"))?
+    }
+  }
+  Ok(bible)
+}
+
+// ---------------------------------------------------------------- the job
+
+#[tauri::command]
+pub fn job_start(app: AppHandle, state: State<AppState>, id: String) -> Res<()> {
+  state.jobs.start(app, state.store.clone(), id)
+}
+
+#[tauri::command]
+pub fn job_pause(state: State<AppState>, id: String) {
+  state.jobs.pause(&id);
+}
+
+#[tauri::command]
+pub fn project_log(state: State<AppState>, id: String) -> Vec<LogEntry> {
+  state.store.read_log(&id, 300)
+}
+
+// ---------------------------------------------------------------- export
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportResult {
+  path: String,
+  warnings: Vec<String>,
+  untranslated: u32,
+}
+
+#[tauri::command]
+pub async fn project_export(app: AppHandle, state: State<'_, AppState>, id: String, path: String) -> Res<ExportResult> {
+  let store = state.store.clone();
+  let meta = load_meta(&state, &id)?;
+  let book_units = store.book(&id)?;
+  let work = load_work(&state, &id, book_units.units.len())?;
+  let source = store.source(&id)?;
+  let env = env(&app, &store.settings());
+  let translations: HashMap<u32, String> =
+    work.units.iter().enumerate().filter_map(|(i, w)| w.text.clone().map(|t| (i as u32, t))).collect();
+  let untranslated = (book_units.units.len() - translations.len()) as u32;
+  let (src, tgt) = (meta.options.source_lang.clone(), meta.options.target_lang.clone());
+  let app2 = app.clone();
+  let path2 = path.clone();
+  let warnings = tauri::async_runtime::spawn_blocking(move || -> Res<Vec<String>> {
+    let opts = WriteOptions { translations: &translations, source_lang: &src, target_lang: &tgt };
+    let written = book::write(&source, &opts, &env).map_err(|e| format!("Не удалось собрать книгу: {e}"))?;
+    write_file(&app2, &path2, &written.bytes)?;
+    Ok(written.warnings)
+  })
+  .await
+  .map_err(|e| e.to_string())??;
+  if let Some(ctx) = state.jobs.ctx(&id) {
+    ctx.log("info", format!("Перевод сохранён: {path}"));
+  } else {
+    store.log(&id, &LogEntry { time: now_ms(), level: "info".into(), text: format!("Перевод сохранён: {path}") });
+  }
+  Ok(ExportResult { path, warnings, untranslated })
+}
+
+/// Opens the folder with the file selected (desktop).
+#[tauri::command]
+pub fn reveal_path(path: String) -> Res<()> {
+  #[cfg(windows)]
+  {
+    use std::os::windows::process::CommandExt;
+    // Explorer reads its own command line: the path must be quoted after "/select,", not the whole argument.
+    std::process::Command::new("explorer").raw_arg(format!("/select,\"{path}\"")).spawn().map_err(|e| e.to_string())?;
+    Ok(())
+  }
+  #[cfg(all(not(windows), not(target_os = "android")))]
+  {
+    let dir = std::path::Path::new(&path).parent().unwrap_or(std::path::Path::new("/")).to_path_buf();
+    std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" }).arg(dir).spawn().map_err(|e| e.to_string())?;
+    Ok(())
+  }
+  #[cfg(target_os = "android")]
+  {
+    let _ = path;
+    Err("На Android папку открывает приложение «Файлы».".into())
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn names_from_paths_and_uris() {
+    assert_eq!(file_name_of(r"C:\Books\Моя книга.epub", Format::Epub), "Моя книга.epub");
+    assert_eq!(file_name_of("content://com.android.providers.downloads.documents/document/primary%3ADownload%2Fnovel.fb2", Format::Fb2), "novel.fb2");
+    assert_eq!(file_name_of("content://x/document/12345", Format::Pdf), "book.pdf");
+    assert_eq!(file_name_of("/sdcard/a.fb2.zip", Format::Fb2Zip), "a.fb2.zip");
+  }
+}

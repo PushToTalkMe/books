@@ -1,0 +1,7 @@
+{
+  "bundle": {
+    "resources": {
+      "pdfium/windows-x64/pdfium.dll": "pdfium.dll"
+    }
+  }
+}

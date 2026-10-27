@@ -1,0 +1,99 @@
+:root {
+  color-scheme: light dark;
+
+  /* Paper */
+  --bg: #f6f3ec;
+  --surface: #fffdf8;
+  --surface-2: #f1ece2;
+  --surface-3: #e6e0d3;
+  --border: #e2dbcc;
+  --border-strong: #cbc2af;
+  --text: #29251f;
+  --text-2: #4a443a;
+  --muted: #6b6356;
+
+  /* One accent: deep teal */
+  --accent: #1f6b66;
+  --accent-hover: #175651;
+  --accent-soft: #dceae5;
+  --accent-text: #175a55;
+  --on-accent: #ffffff;
+  --focus: #2a7f79;
+
+  /* Status */
+  --ok: #2e7148;
+  --ok-soft: #e0eee2;
+  --warn: #93560a;
+  --warn-soft: #f7e9cf;
+  --danger: #ad352b;
+  --danger-soft: #f7e0dc;
+  --on-danger: #ffffff;
+  --info: #335f8c;
+  --info-soft: #e0e9f3;
+  --manual: #694b92;
+  --manual-soft: #ebe3f4;
+  --neutral: #645d51;
+  --neutral-soft: #ebe6dc;
+
+  --shadow: 0 1px 2px rgba(60, 45, 20, 0.05), 0 6px 20px rgba(60, 45, 20, 0.07);
+  --backdrop: rgba(30, 24, 14, 0.45);
+
+  --radius: 8px;
+  --radius-sm: 6px;
+  --font-ui: system-ui, -apple-system, 'Segoe UI', Roboto, 'Noto Sans', 'Helvetica Neue', sans-serif;
+  --font-reading: Georgia, 'PT Serif', 'Noto Serif', serif;
+  --font-mono: ui-monospace, 'Cascadia Mono', Consolas, 'Roboto Mono', 'Noto Sans Mono', monospace;
+
+  --topbar-h: 56px;
+  --gutter: 24px;
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    /* Ink */
+    --bg: #14171c;
+    --surface: #1b1f26;
+    --surface-2: #222730;
+    --surface-3: #2c323d;
+    --border: #2d333d;
+    --border-strong: #414955;
+    --text: #e9e5dc;
+    --text-2: #d0cabe;
+    --muted: #9d978b;
+
+    --accent: #5db3aa;
+    --accent-hover: #78c6bd;
+    --accent-soft: #1c3533;
+    --accent-text: #82cdc4;
+    --on-accent: #0b1918;
+    --focus: #82cdc4;
+
+    --ok: #6cc08b;
+    --ok-soft: #1b3125;
+    --warn: #e2a74c;
+    --warn-soft: #382b16;
+    --danger: #f08174;
+    --danger-soft: #3b2020;
+    --on-danger: #1d0b09;
+    --info: #8ab3e1;
+    --info-soft: #1c2a3b;
+    --manual: #bba3e2;
+    --manual-soft: #2b2440;
+    --neutral: #a59f93;
+    --neutral-soft: #292e36;
+
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 8px 24px rgba(0, 0, 0, 0.3);
+    --backdrop: rgba(4, 6, 10, 0.6);
+  }
+}
+
+@media (max-width: 640px) {
+  :root {
+    --topbar-h: 52px;
+    --gutter: 16px;
+  }
+}

@@ -1,0 +1,53 @@
+[package]
+name = "folio"
+version = "0.1.0"
+description = "Folio — book translation (EPUB, FB2, PDF) with local language models"
+authors = []
+license = ""
+repository = ""
+edition = "2024"
+rust-version = "1.90"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[lib]
+name = "app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.7.3", features = [] }
+
+[dependencies]
+serde_json = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+log = "0.4"
+tauri = { version = "2.12.4", features = [] }
+tauri-plugin-log = "2"
+# Its reqwest (rustls) talks to the model server from Rust: no CORS, the same on Windows and Android.
+tauri-plugin-http = "2"
+# Native "Open" / "Save as" dialogs; reading and writing the chosen files (content:// URIs on Android too).
+tauri-plugin-dialog = "2"
+tauri-plugin-fs = "2"
+tokio = { version = "1", features = ["time", "sync", "macros", "rt"] }
+# EPUB and zipped FB2: reading, and writing back with every untouched entry copied as is.
+zip = { version = "9.1.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+# FB2 files in windows-1251, KOI8-R and other single-byte encodings.
+encoding_rs = "0.8"
+# PDF: text with positions, removing the original text and drawing the translation (Google's PDFium, loaded at run time).
+pdfium-render = { version = "0.9.4", default-features = false, features = ["pdfium_latest", "thread_safe"] }
+# Glyph widths of the fonts the translation is typeset with in PDF.
+ttf-parser = "0.25"
+regex = "1"
+
+[dev-dependencies]
+# PDF tests make pages with pictures and render them to PNG (only in test builds).
+pdfium-render = { version = "0.9.4", default-features = false, features = ["pdfium_latest", "thread_safe", "image_latest"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+# Graphics memory and installed RAM for the model advice in the settings (already used by Tauri itself).
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_System_SystemInformation"] }
+
+[profile.dev.package."*"]
+# Parsing and typesetting big books stays quick in debug builds.
+opt-level = 2

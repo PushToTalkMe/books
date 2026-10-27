@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1f7a74"/>
+      <stop offset="1" stop-color="#1d3b63"/>
+    </linearGradient>
+  </defs>
+  <!-- Folio: an open book; the left page holds the original's lines, the right page the translation's (amber). -->
+  <rect width="1024" height="1024" rx="232" fill="url(#bg)"/>
+  <path d="M512 318 C440 268 330 258 214 288 L214 742 C330 714 440 722 512 770 Z" fill="#ffffff"/>
+  <path d="M512 318 C584 268 694 258 810 288 L810 742 C694 714 584 722 512 770 Z" fill="#f4f1ea"/>
+  <path d="M512 318 L512 770" stroke="#1d3b63" stroke-opacity="0.25" stroke-width="10"/>
+  <g stroke-linecap="round" stroke-width="30" fill="none">
+    <path d="M282 410 L446 410 M282 484 L446 484 M282 558 L404 558 M282 632 L430 632" stroke="#1f7a74"/>
+    <path d="M578 410 L742 410 M578 484 L716 484 M578 558 L742 558 M578 632 L668 632" stroke="#e0a526"/>
+  </g>
+</svg>
