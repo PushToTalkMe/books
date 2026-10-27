@@ -36,6 +36,10 @@ export interface Settings {
   translator: string | null;
   reviewer: string | null;
   editor: string | null;
+  /** Endpoint with a vision model that reads scanned pages (glm-ocr, deepseek-ocr, qwen3-vl…); null — none. */
+  recognizer: string | null;
+  /** Check the recognizer with the built-in Tesseract (tesseract.js in this window). */
+  controlOcr: boolean;
   /** Target language for new books, e.g. "ru". */
   targetLang: string;
   /** Extra folder with .ttf/.otf fonts for typesetting PDF translations ('' — system fonts only). */
@@ -70,6 +74,58 @@ export interface Hardware {
   os: string;
 }
 
+// ---------------------------------------------------------------- models on the server
+
+export interface ServerModel {
+  /** As the server names it: "glm-ocr:latest", "qwen/qwen3-vl-8b". */
+  name: string;
+  /** Bytes on the server's disk. */
+  size: number | null;
+  /** Reads pictures; null — the server did not say. */
+  vision: boolean | null;
+  /** "8.8B". */
+  parameters: string | null;
+  /** "Q4_K_M". */
+  quantization: string | null;
+}
+
+export interface ServerInfo {
+  kind: EndpointKind;
+  /** Which server it is: Ollama, LM Studio 0.4+ (downloads by its own API) or another. */
+  server: 'ollama' | 'lmstudio' | 'other';
+  /** Ollama's version, e.g. "0.13.5". */
+  version: string | null;
+  /** The server takes a command to download a model (Ollama, LM Studio 0.4+). */
+  canPull: boolean;
+  models: ServerModel[];
+}
+
+export type PullState = 'running' | 'done' | 'failed' | 'cancelled';
+/** start — the server looks the model up; download — files are coming; verify — checking them; finish — registering. */
+export type PullPhase = 'start' | 'download' | 'verify' | 'finish';
+
+/** A model the server downloads at the user's request (event "model-pull"). */
+export interface ModelPull {
+  /** "<server>|<model>". */
+  key: string;
+  /** The server's address. */
+  server: string;
+  model: string;
+  state: PullState;
+  phase: PullPhase;
+  /** Folio can stop it (Ollama); LM Studio's downloads are stopped in its own window. */
+  cancellable: boolean;
+  /** Bytes downloaded and to download, over the files the server has named so far. */
+  completed: number;
+  total: number;
+  /** Bytes a second. */
+  speed: number | null;
+  error: string | null;
+  /** ms since 1970. */
+  started: number;
+  updated: number;
+}
+
 // ---------------------------------------------------------------- projects (one book each)
 
 /** fast — translation with automatic checks; standard — + review by a second pass and fixes;
@@ -86,6 +142,8 @@ export interface ProjectOptions {
   polish: boolean;
   /** Stop after the glossary is made so the user can check names and terms. */
   pauseForGlossary: boolean;
+  /** Scans: stop after recognition so the user can check the pages. */
+  pauseAfterOcr: boolean;
   /** Source tokens per translation request (300–4000). */
   chunkTokens: number;
   /** The user's instructions to the translator. */
@@ -97,7 +155,12 @@ export interface ProjectOptions {
 }
 
 export type JobStatus = 'idle' | 'running' | 'paused' | 'waiting' | 'done' | 'error';
-export type StageKey = 'analysis' | 'glossary' | 'translate' | 'review' | 'polish' | 'final';
+/** 'ocr' exists only for scans (`ProjectSummary.scan`). */
+export type StageKey = 'ocr' | 'analysis' | 'glossary' | 'translate' | 'review' | 'polish' | 'final';
+
+/** A book whose pages are pictures: a PDF of scans, a PDF of scans under an invisible OCR layer, an EPUB of
+ *  page images (it becomes a text EPUB when saved). */
+export type ScanKind = 'pdfImages' | 'pdfOcrLayer' | 'epubImages';
 export type StageState = 'pending' | 'running' | 'done' | 'skipped';
 
 export interface StageInfo {
@@ -127,6 +190,11 @@ export interface ProjectSummary {
   translated: number;
   words: number;
   error: string | null;
+  /** Set for scans; units and words stay 0 until the pages are recognized. */
+  scan: ScanKind | null;
+  pages: number;
+  /** With status 'waiting': what the user is asked to check — 'ocr' (the pages) or 'glossary'. */
+  waiting: StageKey | null;
 }
 
 export interface ChapterInfo {
@@ -212,6 +280,79 @@ export interface ExportResult {
   warnings: string[];
   /** Units written in the original language because they have no translation yet. */
   untranslated: number;
+}
+
+// ---------------------------------------------------------------- scans
+
+export type BlockKind = 'heading' | 'paragraph' | 'verse' | 'note' | 'caption' | 'header' | 'pageNumber' | 'picture' | 'table' | 'other';
+export type PageStatus = 'pending' | 'recognized' | 'corrected' | 'checked';
+
+/** x0, y0, x1, y1 in pixels of the page image (`ScanPage.width` × `height`), origin top left. */
+export type Rect = [number, number, number, number];
+
+export interface ScanBlock {
+  /** Unique within the page. */
+  id: number;
+  kind: BlockKind;
+  bbox: Rect;
+  /** Tagged text after correction (what is translated). */
+  text: string;
+  /** What the recognizer read. */
+  raw: string;
+  /** The control OCR's reading, when it differs. */
+  control: string | null;
+  /** 0..1 */
+  confidence: number;
+  /** In Russian: "Расходится с контрольным распознаванием"… */
+  flags: string[];
+  edited: boolean;
+  lineHeight: number | null;
+  align: string | null;
+}
+
+export interface ScanPage {
+  index: number;
+  width: number;
+  height: number;
+  status: PageStatus;
+  /** The model the text came from, or "OCR-слой PDF". */
+  engine: string;
+  blocks: ScanBlock[];
+  warnings: string[];
+}
+
+export interface ScanPageInfo {
+  index: number;
+  status: PageStatus;
+  blocks: number;
+  /** Blocks with flags not yet edited by the user. */
+  flagged: number;
+}
+
+/** Event "ocr-control-request": the core asks this window to read a page with tesseract.js. */
+export interface OcrControlRequest {
+  requestId: number;
+  /** The page image, base64. */
+  image: string;
+  mime: string;
+  /** Tesseract languages, e.g. "eng" or "rus+eng". */
+  langs: string;
+}
+
+export interface OcrControlLine {
+  /** Pixels of the image sent. */
+  bbox: Rect;
+  text: string;
+  /** 0..100, as Tesseract reports it. */
+  confidence: number;
+  /** Index of the Tesseract paragraph the line belongs to (counted over the whole page, in Tesseract's order). */
+  paragraph: number;
+}
+
+export interface OcrControlResult {
+  width: number;
+  height: number;
+  lines: OcrControlLine[];
 }
 
 // ---------------------------------------------------------------- events

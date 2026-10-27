@@ -18,13 +18,15 @@
     "windows:build": "node scripts/tauri.mjs build",
     "release": "node scripts/release.mjs",
     "fetch-pdfium": "node scripts/fetch-pdfium.mjs",
-    "postinstall": "node scripts/fetch-pdfium.mjs"
+    "fetch-tessdata": "node scripts/fetch-tessdata.mjs",
+    "postinstall": "node scripts/fetch-pdfium.mjs && node scripts/fetch-tessdata.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.12.4",
     "@tauri-apps/plugin-dialog": "^2.8.3",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "tesseract.js": "^7.0.0"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.12.3",

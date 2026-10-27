@@ -240,6 +240,19 @@ function ensurePdfium(o) {
   return false;
 }
 
+// ---------------------------------------------------------------- Tesseract language data
+
+/** Language data of the built-in control OCR (scripts/fetch-tessdata.mjs): public/tessdata, bundled with the interface. */
+async function ensureTessdata(o) {
+  const { tessdataReady } = await import(pathToFileURL(path.join(ROOT, 'scripts', 'fetch-tessdata.mjs')).href);
+  if (tessdataReady()) { ok('Tesseract language data'); return true; }
+  if (o.check) { bad('Tesseract language data is missing: npm run fetch-tessdata'); return false; }
+  info('downloading Tesseract language data…');
+  if (loud(process.execPath, [path.join(ROOT, 'scripts', 'fetch-tessdata.mjs')], { cwd: ROOT })) { ok('Tesseract language data'); return true; }
+  bad('could not download Tesseract language data: npm run fetch-tessdata');
+  return false;
+}
+
 // ---------------------------------------------------------------- entry points
 
 /**
@@ -254,6 +267,7 @@ export async function ensure(o = {}) {
     if (WIN) fine = (await ensureBuildTools(o)) && fine;
     if (fine) fine = (await ensureRust(o)) && fine;
     if (fine) fine = ensurePdfium(o) && fine;
+    if (fine) fine = (await ensureTessdata(o)) && fine;
     if (o.android && fine) fine = ensureAndroid(o) && fine;
     return fine;
   } finally {
@@ -280,6 +294,7 @@ async function main() {
   }
   fine = (await ensureRust(o)) && fine;
   fine = ensurePdfium(o) && fine;
+  fine = (await ensureTessdata(o)) && fine;
   if (o.android) fine = ensureAndroid(o) && fine;
   console.log(fine
     ? '\nReady. Next:\n  npm run tauri dev      — the desktop app with live reload\n  npm run windows:build  — Windows installers (src-tauri/target/release/bundle)\n  npm run android:apk    — a debug APK for a phone (after npm run setup -- --android)\n  npm run dev            — the interface alone in a browser, on sample data'

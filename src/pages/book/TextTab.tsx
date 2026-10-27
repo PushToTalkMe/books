@@ -3,7 +3,7 @@ import { api } from '../../api/commands';
 import type { ChapterInfo, Project, UnitView } from '../../api/types';
 import { Button } from '../../components/Button';
 import { Segmented } from '../../components/Field';
-import { ErrorState } from '../../components/Notice';
+import { ErrorState, Notice } from '../../components/Notice';
 import { Loading } from '../../components/Spinner';
 import { useConfirm } from '../../hooks/confirm';
 import { useProjectChanged } from '../../hooks/jobEvents';
@@ -41,7 +41,8 @@ export const TextTab = memo(function TextTab({ project, onProjectReload }: Props
   const [selected, setSelected] = useState<ReadonlySet<number>>(() => new Set());
   const [redoing, setRedoing] = useState(false);
 
-  const units = useAsync(() => api.projectUnits(project.id, chapter), [project.id, chapter]);
+  const hasText = project.chapters.length > 0;
+  const units = useAsync(() => (hasText ? api.projectUnits(project.id, chapter) : Promise.resolve([])), [project.id, chapter, hasText]);
   const { reload, setData } = units;
   useProjectChanged(project.id, () => void reload(), 3000);
 
@@ -120,6 +121,16 @@ export const TextTab = memo(function TextTab({ project, onProjectReload }: Props
     { value: 'issues' as const, label: 'С замечаниями', count: counts.issues },
     { value: 'untranslated' as const, label: 'Без перевода', count: counts.untranslated },
   ];
+
+  if (!hasText) {
+    return (
+      <Notice tone="info" title={project.scan ? 'Текст появится после распознавания' : 'В книге не найден текст'}>
+        {project.scan
+          ? 'Страницы этой книги — картинки. Когда они будут распознаны и проверены, здесь появится текст оригинала и перевод.'
+          : 'Folio не нашёл в файле текста для перевода — подробности в журнале на вкладке «Ход работы».'}
+      </Notice>
+    );
+  }
 
   return (
     <div className="text-tab">

@@ -1,9 +1,9 @@
 import { useSyncExternalStore } from 'react';
 
-export type BookTab = 'progress' | 'glossary' | 'text';
+export type BookTab = 'progress' | 'pages' | 'glossary' | 'text';
 export type Route = { page: 'library' } | { page: 'settings' } | { page: 'book'; id: string; tab: BookTab };
 
-const TABS: readonly BookTab[] = ['progress', 'glossary', 'text'];
+const TABS: readonly BookTab[] = ['progress', 'pages', 'glossary', 'text'];
 
 export function parseHash(hash: string): Route {
   const parts = hash.replace(/^#\/?/, '').split('/').filter(Boolean).map(decodeSafe);

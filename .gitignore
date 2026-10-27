@@ -1,5 +1,7 @@
 node_modules/
 dist/
+# Tesseract language data, downloaded by scripts/fetch-tessdata.mjs
+public/tessdata/
 .vite/
 .env
 .env.*

@@ -8,9 +8,12 @@ mod extract;
 mod fonts;
 mod hyphen;
 mod layout;
+mod scan;
 #[cfg(all(test, windows))]
 mod tests;
 mod typeset;
+
+pub use scan::{ocr_layer, render_page, scan_info, write_scan};
 
 use super::{Chapter, Env, Format, Parsed, Unit, UnitKind, WriteOptions, Written, tagged};
 use fonts::{FontReq, FontSet};
@@ -35,6 +38,12 @@ pub fn parse(bytes: &[u8], env: &Env) -> Result<Parsed, String> {
     .enumerate()
     .map(|(i, u)| Unit { id: i as u32, chapter: of_unit[i], kind: u.kind, text: u.text.clone() })
     .collect();
+  let (title, authors, language) = metadata(&doc);
+  Ok(Parsed { format: Format::Pdf, title, authors, language, chapters, units, warnings: page_warnings(&ex) })
+}
+
+/// Title, authors (separated by ';') and the declared language.
+fn metadata(doc: &PdfDocument) -> (Option<String>, Vec<String>, Option<String>) {
   let meta = doc.metadata();
   let title = meta
     .get(PdfDocumentMetadataTagType::Title)
@@ -45,7 +54,7 @@ pub fn parse(bytes: &[u8], env: &Env) -> Result<Parsed, String> {
     .map(|a| a.value().split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
     .unwrap_or_default();
   let language = doc.catalog().get_language().ok().map(|l| l.trim().to_string()).filter(|l| !l.is_empty());
-  Ok(Parsed { format: Format::Pdf, title, authors, language, chapters, units, warnings: page_warnings(&ex) })
+  (title, authors, language)
 }
 
 fn no_text(ex: &extract::Doc) -> String {

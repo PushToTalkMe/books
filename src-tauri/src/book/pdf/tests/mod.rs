@@ -2,6 +2,7 @@
 //! in the temp folder (folio-pdf-tests) to look at.
 
 mod common;
+mod scan;
 
 use common::*;
 use crate::book::{Parsed, UnitKind, WriteOptions, pdf, tagged};

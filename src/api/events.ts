@@ -1,12 +1,14 @@
 import { listen } from '@tauri-apps/api/event';
 import { inTauri } from '../lib/platform';
 import { loadMock } from './commands';
-import type { JobLog, JobProgress, ProjectChanged } from './types';
+import type { JobLog, JobProgress, ModelPull, OcrControlRequest, ProjectChanged } from './types';
 
 export interface EventMap {
   'job-progress': JobProgress;
   'job-log': JobLog;
   'project-changed': ProjectChanged;
+  'ocr-control-request': OcrControlRequest;
+  'model-pull': ModelPull;
 }
 export type EventName = keyof EventMap;
 

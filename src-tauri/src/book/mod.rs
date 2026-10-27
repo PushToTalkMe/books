@@ -18,6 +18,7 @@ mod model;
 pub mod pdf;
 #[cfg(test)]
 mod samples;
+pub mod scan;
 pub mod tagged;
 pub mod xml;
 
@@ -67,6 +68,15 @@ pub fn parse(bytes: &[u8], env: &Env) -> Result<Parsed, String> {
     Some(Format::Fb2Zip) => fb2::parse_zip(bytes),
     Some(Format::Pdf) => pdf::parse(bytes, env),
     None => Err("unknown-format".into()),
+  }
+}
+
+/// Whether the file is a scan — pages as pictures — and what kind (see `scan`).
+pub fn scan_info(bytes: &[u8], env: &Env) -> Option<scan::ScanSource> {
+  match detect(bytes) {
+    Some(Format::Pdf) => pdf::scan_info(bytes, env),
+    Some(Format::Epub) => epub::scan_info(bytes),
+    _ => None,
   }
 }
 

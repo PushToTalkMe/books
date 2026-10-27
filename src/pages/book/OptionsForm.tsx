@@ -131,6 +131,14 @@ export function OptionsForm({ project, status, onSaved, registerPendingSave }: P
       </fieldset>
 
       <div className="toggles">
+        {project.scan !== null && (
+          <Toggle
+            checked={draft.pauseAfterOcr}
+            onChange={(v) => set('pauseAfterOcr', v)}
+            label="Остановиться после распознавания"
+            hint="Чтобы проверить распознанный текст страниц до перевода: исправленная ошибка распознавания не превратится в ошибку перевода."
+          />
+        )}
         <Toggle
           checked={draft.analysis}
           onChange={(v) => set('analysis', v)}

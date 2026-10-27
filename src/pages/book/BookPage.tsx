@@ -14,6 +14,7 @@ import { suggestedExportName } from '../../lib/files';
 import { BookHeader, type BookAction } from './BookHeader';
 import { ExportResultDialog } from './ExportResultDialog';
 import { GlossaryTab } from './GlossaryTab';
+import { PagesTab } from './PagesTab';
 import { ProgressTab } from './ProgressTab';
 import { TextTab } from './TextTab';
 import './book.css';
@@ -117,19 +118,25 @@ export function BookPage({ id, tab }: { id: string; tab: BookTab }) {
   }
 
   const status: JobStatus = live?.status ?? p.status;
+  const scan = p.scan !== null;
+  // What a waiting job asks for; until the project is reloaded, the stage the job stopped after tells it.
+  const waitingFor = status === 'waiting' ? (p.waiting ?? (live?.stage === 'ocr' ? 'ocr' : 'glossary')) : null;
+  const view: BookTab = tab === 'pages' && !scan ? 'progress' : tab;
   const issues = p.chapters.reduce((n, c) => n + c.issues, 0);
   const tabs: TabItem<BookTab>[] = [
     { value: 'progress', label: 'Ход работы' },
-    { value: 'glossary', label: 'Глоссарий', badge: status === 'waiting' ? '!' : undefined },
+    ...(scan ? [{ value: 'pages' as const, label: 'Страницы', badge: waitingFor === 'ocr' ? '!' : undefined }] : []),
+    { value: 'glossary', label: 'Глоссарий', badge: waitingFor === 'glossary' ? '!' : undefined },
     { value: 'text', label: 'Текст', badge: issues > 0 ? issues.toLocaleString('ru-RU') : undefined },
   ];
   const panel = (t: BookTab) => ({
     role: 'tabpanel',
     id: `book-panel-${t}`,
     'aria-labelledby': `book-tab-${t}`,
-    hidden: tab !== t,
+    hidden: view !== t,
     className: 'tab-panel',
   });
+  const openTab = (t: BookTab) => navigate({ page: 'book', id, tab: t }, true);
 
   return (
     <div className="page page-wide">
@@ -141,19 +148,33 @@ export function BookPage({ id, tab }: { id: string; tab: BookTab }) {
         project={p}
         live={live}
         status={status}
+        waitingFor={waitingFor}
         busy={busy}
         onStart={start}
         onPause={pause}
         onExport={exportBook}
-        onOpenGlossary={() => navigate({ page: 'book', id, tab: 'glossary' }, true)}
-        glossaryOpen={tab === 'glossary'}
+        onOpenTab={openTab}
+        tab={view}
       />
 
-      <Tabs items={tabs} value={tab} onChange={(t) => navigate({ page: 'book', id, tab: t }, true)} label="Разделы книги" idPrefix="book" />
+      <Tabs items={tabs} value={view} onChange={openTab} label="Разделы книги" idPrefix="book" />
 
-      {visited.has('progress') && (
+      {(visited.has('progress') || view === 'progress') && (
         <div {...panel('progress')}>
           <ProgressTab project={p} status={status} live={live} onProjectUpdate={onProjectUpdate} registerPendingSave={registerPendingSave} />
+        </div>
+      )}
+      {scan && visited.has('pages') && (
+        <div {...panel('pages')}>
+          <PagesTab
+            project={p}
+            active={view === 'pages'}
+            waiting={waitingFor === 'ocr'}
+            busy={busy === 'start'}
+            onContinue={start}
+            onProjectReload={reloadProject}
+            registerPendingSave={registerPendingSave}
+          />
         </div>
       )}
       {visited.has('glossary') && (
@@ -162,6 +183,7 @@ export function BookPage({ id, tab }: { id: string; tab: BookTab }) {
             projectId={id}
             chapters={p.chapters}
             status={status}
+            waiting={waitingFor === 'glossary'}
             busy={busy === 'start'}
             onContinue={start}
             registerPendingSave={registerPendingSave}

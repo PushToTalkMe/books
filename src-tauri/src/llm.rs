@@ -98,7 +98,7 @@ pub struct Stream<'a> {
   pub on_tokens: &'a (dyn Fn(u32) + Send + Sync),
 }
 
-fn client() -> &'static reqwest::Client {
+pub(crate) fn client() -> &'static reqwest::Client {
   static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
   CLIENT.get_or_init(|| {
     reqwest::Client::builder()
@@ -118,22 +118,22 @@ fn openai_base(url: &str) -> String {
   if path_empty { format!("{url}/v1") } else { url.to_string() }
 }
 
-fn ollama_base(url: &str) -> String {
+pub(crate) fn ollama_base(url: &str) -> String {
   let url = url.trim().trim_end_matches('/');
   url.strip_suffix("/api").unwrap_or(url).to_string()
 }
 
 /// The server's own root (no /v1): llama.cpp's /props and LM Studio's /api/v0 live there.
-fn server_root(url: &str) -> String {
+pub(crate) fn server_root(url: &str) -> String {
   let base = openai_base(url);
   base.strip_suffix("/v1").unwrap_or(&base).to_string()
 }
 
-fn with_auth(req: reqwest::RequestBuilder, ep: &Endpoint) -> reqwest::RequestBuilder {
+pub(crate) fn with_auth(req: reqwest::RequestBuilder, ep: &Endpoint) -> reqwest::RequestBuilder {
   if ep.api_key.trim().is_empty() { req } else { req.header("Authorization", format!("Bearer {}", ep.api_key.trim())) }
 }
 
-fn connection_error(e: reqwest::Error) -> LlmError {
+pub(crate) fn connection_error(e: reqwest::Error) -> LlmError {
   if e.is_timeout() {
     LlmError::Timeout
   } else if e.is_connect() || e.is_request() || e.is_body() {
@@ -143,13 +143,13 @@ fn connection_error(e: reqwest::Error) -> LlmError {
   }
 }
 
-fn short(s: &str) -> String {
+pub(crate) fn short(s: &str) -> String {
   let s = s.trim();
   if s.chars().count() > 300 { s.chars().take(300).collect::<String>() + "…" } else { s.to_string() }
 }
 
 /// The error text a server puts in its body: {"error": "..."} or {"error": {"message": "..."}}.
-fn error_text(status: reqwest::StatusCode, body: &str) -> String {
+pub(crate) fn error_text(status: reqwest::StatusCode, body: &str) -> String {
   let msg = serde_json::from_str::<Value>(body)
     .ok()
     .and_then(|v| {
@@ -167,7 +167,11 @@ fn no_think_field() -> &'static Mutex<HashSet<String>> {
 }
 
 /// Waits for a chunk of the answer, giving up on cancel or after `limit`.
-async fn next_chunk(resp: &mut reqwest::Response, cancel: &AtomicBool, limit: Duration) -> Result<Option<Vec<u8>>, LlmError> {
+pub(crate) async fn next_chunk(resp: &mut reqwest::Response, cancel: &AtomicBool, limit: Duration) -> Result<Option<Vec<u8>>, LlmError> {
+  // A stream that never pauses must stop too.
+  if cancel.load(Ordering::Relaxed) {
+    return Err(LlmError::Cancelled);
+  }
   let started = Instant::now();
   let chunk = resp.chunk();
   tokio::pin!(chunk);
@@ -187,12 +191,13 @@ async fn next_chunk(resp: &mut reqwest::Response, cancel: &AtomicBool, limit: Du
 }
 
 /// Splits streamed bytes into complete lines (a UTF-8 character may be cut between chunks).
-struct Lines {
+#[derive(Default)]
+pub(crate) struct Lines {
   buf: Vec<u8>,
 }
 
 impl Lines {
-  fn push(&mut self, bytes: &[u8]) -> Vec<String> {
+  pub(crate) fn push(&mut self, bytes: &[u8]) -> Vec<String> {
     self.buf.extend_from_slice(bytes);
     let mut out = Vec::new();
     while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
@@ -205,7 +210,7 @@ impl Lines {
     out
   }
 
-  fn rest(&mut self) -> Option<String> {
+  pub(crate) fn rest(&mut self) -> Option<String> {
     let s = String::from_utf8_lossy(&self.buf).trim().to_string();
     self.buf.clear();
     (!s.is_empty()).then_some(s)
@@ -259,13 +264,32 @@ pub fn estimate_tokens(text: &str) -> u32 {
   t.ceil() as u32 + 1
 }
 
+/// A picture sent along with the user's message (a page of a scan for a vision model).
+#[derive(Clone, Copy)]
+pub struct Image<'a> {
+  pub bytes: &'a [u8],
+  /// "image/jpeg", "image/png".
+  pub mime: &'a str,
+}
+
+fn base64_of(bytes: &[u8]) -> String {
+  use base64::Engine;
+  base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
 pub async fn chat(ep: &Endpoint, req: &Request, live: &Stream<'_>) -> Result<Reply, LlmError> {
+  chat_with_images(ep, req, &[], live).await
+}
+
+/// A request with pictures: Ollama gets them in the message's "images", OpenAI-compatible servers as
+/// "image_url" parts with data URLs (LM Studio, llama.cpp server, vLLM).
+pub async fn chat_with_images(ep: &Endpoint, req: &Request, images: &[Image<'_>], live: &Stream<'_>) -> Result<Reply, LlmError> {
   if live.cancel.load(Ordering::Relaxed) {
     return Err(LlmError::Cancelled);
   }
   match ep.kind {
-    EndpointKind::Ollama => chat_ollama(ep, req, live).await,
-    EndpointKind::Openai => chat_openai(ep, req, live).await,
+    EndpointKind::Ollama => chat_ollama(ep, req, images, live).await,
+    EndpointKind::Openai => chat_openai(ep, req, images, live).await,
   }
 }
 
@@ -322,15 +346,19 @@ impl Collect {
   }
 }
 
-async fn chat_ollama(ep: &Endpoint, req: &Request, live: &Stream<'_>) -> Result<Reply, LlmError> {
+async fn chat_ollama(ep: &Endpoint, req: &Request, images: &[Image<'_>], live: &Stream<'_>) -> Result<Reply, LlmError> {
   let url = format!("{}/api/chat", ollama_base(&ep.url));
   let key = format!("{}|{}", ep.url, ep.model);
   let send_think = !no_think_field().lock().unwrap().contains(&key);
+  let mut user = json!({ "role": "user", "content": req.user });
+  if !images.is_empty() {
+    user["images"] = json!(images.iter().map(|i| base64_of(i.bytes)).collect::<Vec<_>>());
+  }
   let mut body = json!({
     "model": ep.model,
     "messages": [
       { "role": "system", "content": req.system },
-      { "role": "user", "content": req.user },
+      user,
     ],
     "stream": true,
     "keep_alive": "30m",
@@ -360,7 +388,7 @@ async fn chat_ollama(ep: &Endpoint, req: &Request, live: &Stream<'_>) -> Result<
     // Older servers and models without a thinking switch reject the field: try once more without it.
     if send_think && text.contains("think") {
       no_think_field().lock().unwrap().insert(key);
-      return Box::pin(chat_ollama(ep, req, live)).await;
+      return Box::pin(chat_ollama(ep, req, images, live)).await;
     }
     return Err(LlmError::Server(error_text(status, &text)));
   }
@@ -401,13 +429,22 @@ async fn chat_ollama(ep: &Endpoint, req: &Request, live: &Stream<'_>) -> Result<
   Ok(got.finish(prompt_tokens, output_tokens))
 }
 
-async fn chat_openai(ep: &Endpoint, req: &Request, live: &Stream<'_>) -> Result<Reply, LlmError> {
+async fn chat_openai(ep: &Endpoint, req: &Request, images: &[Image<'_>], live: &Stream<'_>) -> Result<Reply, LlmError> {
   let url = format!("{}/chat/completions", openai_base(&ep.url));
+  let content = if images.is_empty() {
+    json!(req.user)
+  } else {
+    let mut parts = vec![json!({ "type": "text", "text": req.user })];
+    for i in images {
+      parts.push(json!({ "type": "image_url", "image_url": { "url": format!("data:{};base64,{}", i.mime, base64_of(i.bytes)) } }));
+    }
+    json!(parts)
+  };
   let mut body = json!({
     "model": ep.model,
     "messages": [
       { "role": "system", "content": req.system },
-      { "role": "user", "content": req.user },
+      { "role": "user", "content": content },
     ],
     "stream": true,
     "stream_options": { "include_usage": true },
@@ -505,8 +542,23 @@ pub struct ProbeResult {
   pub error: Option<String>,
 }
 
-async fn get_json(ep: &Endpoint, url: &str) -> Result<Value, LlmError> {
+pub(crate) async fn get_json(ep: &Endpoint, url: &str) -> Result<Value, LlmError> {
   let resp = with_auth(client().get(url), ep).timeout(Duration::from_secs(20)).send().await.map_err(connection_error)?;
+  json_of(resp).await
+}
+
+pub(crate) async fn post_json(ep: &Endpoint, url: &str, body: &Value) -> Result<Value, LlmError> {
+  let resp = with_auth(client().post(url), ep)
+    .header("Content-Type", "application/json")
+    .timeout(Duration::from_secs(20))
+    .body(body.to_string())
+    .send()
+    .await
+    .map_err(connection_error)?;
+  json_of(resp).await
+}
+
+async fn json_of(resp: reqwest::Response) -> Result<Value, LlmError> {
   let status = resp.status();
   let text = resp.text().await.map_err(connection_error)?;
   if !status.is_success() {

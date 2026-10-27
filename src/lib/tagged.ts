@@ -96,6 +96,26 @@ export function compareTags(source: string, translation: string): TagDiff {
   return { missing, extra };
 }
 
+/** Malformed markup in an edited text: closing tags with no opening one, tags left open. */
+export function tagProblems(input: string): string[] {
+  const problems: string[] = [];
+  const open: string[] = [];
+  for (const tok of tokenize(input)) {
+    if (tok.t === 'open') open.push(`${tok.name}${tok.n}`);
+    else if (tok.t === 'close') {
+      const key = `${tok.name}${tok.n}`;
+      const at = open.lastIndexOf(key);
+      if (at < 0) {
+        problems.push(`лишний закрывающий тег </${key}>`);
+        continue;
+      }
+      for (const k of open.splice(at)) if (k !== key) problems.push(`тег <${k}> не закрыт`);
+    }
+  }
+  for (const k of open) problems.push(`тег <${k}> не закрыт`);
+  return problems;
+}
+
 /** The text without tags, for search and length estimates. */
 export function plainText(input: string): string {
   return tokenize(input)

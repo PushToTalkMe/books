@@ -8,12 +8,17 @@ use pdfium_render::prelude::*;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-pub const DLL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/pdfium/windows-x64/pdfium.dll");
+/// PDFium for the tests: `FOLIO_PDFIUM` when set (a test crate outside the app), else the app's own copy.
+pub fn dll() -> std::path::PathBuf {
+  std::env::var_os("FOLIO_PDFIUM")
+    .map(std::path::PathBuf::from)
+    .unwrap_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/pdfium/windows-x64/pdfium.dll").into())
+}
 
 pub fn pdfium() -> &'static Pdfium {
   static P: OnceLock<&'static Pdfium> = OnceLock::new();
   P.get_or_init(|| {
-    let p = match Pdfium::bind_to_library(DLL) {
+    let p = match Pdfium::bind_to_library(dll()) {
       Ok(b) => Pdfium::new(b),
       Err(_) => Pdfium::default(),
     };
@@ -28,7 +33,7 @@ pub fn serial() -> std::sync::MutexGuard<'static, ()> {
 }
 
 pub fn env() -> Env {
-  Env { pdfium: Some(DLL.into()), font_dirs: vec![] }
+  Env { pdfium: Some(dll()), font_dirs: vec![] }
 }
 
 pub fn out_dir() -> std::path::PathBuf {

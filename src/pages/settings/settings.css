@@ -111,6 +111,142 @@
   }
 }
 
+/* models for scans */
+
+.ocr-server {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 0;
+  margin-bottom: 12px;
+  font-size: 0.875rem;
+}
+
+.ocr-server span + span::before {
+  content: '·';
+  margin: 0 8px;
+}
+
+.ocr-models {
+  list-style: none;
+  margin: 12px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 10px;
+}
+
+.ocr-model.is-current {
+  border-color: var(--ok);
+}
+
+.ocr-model-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 16px;
+}
+
+.ocr-model-main {
+  min-width: 0;
+  flex: 1 1 320px;
+}
+
+.ocr-model-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  font-weight: 650;
+}
+
+.ocr-model-name {
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+  font-weight: 400;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+.ocr-model-about {
+  margin-top: 4px;
+  color: var(--text-2);
+  font-size: 0.9rem;
+  max-width: 76ch;
+}
+
+.ocr-model-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 0;
+  margin-top: 6px;
+  font-size: 0.8125rem;
+  color: var(--muted);
+}
+
+.ocr-model-meta span + span::before {
+  content: '·';
+  margin: 0 8px;
+  color: var(--muted);
+}
+
+.ocr-model-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.ocr-pull {
+  margin-top: 12px;
+}
+
+.ocr-pull-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  margin-top: 6px;
+  font-size: 0.8125rem;
+  color: var(--text-2);
+}
+
+.ocr-pull-line .btn {
+  margin-left: auto;
+}
+
+.ocr-pull-error {
+  margin-top: 8px;
+  font-size: 0.875rem;
+}
+
+.ocr-subtitle {
+  margin: 20px 0 0;
+  font-size: 0.9375rem;
+  font-weight: 650;
+}
+
+.ocr-custom {
+  margin-top: 20px;
+}
+
+.ocr-none {
+  margin-top: 12px;
+}
+
+.ocr-custom .field {
+  margin-bottom: 0;
+}
+
+@media (max-width: 640px) {
+  .ocr-model-actions,
+  .ocr-model-actions .btn {
+    width: 100%;
+  }
+  .ocr-model-actions .btn {
+    justify-content: center;
+  }
+}
+
 /* advice */
 
 .advice-table-wrap {

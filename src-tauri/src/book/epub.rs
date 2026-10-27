@@ -4,8 +4,12 @@
 //! Writing rebuilds the archive in the original entry order: "mimetype" first and stored, untouched entries copied
 //! raw (the same compressed bytes), changed documents deflated. A changed document is the original text with the
 //! translated units replaced and its language attributes set; nothing else in it moves.
+//!
+//! Scans packed into EPUB (pages as pictures, next to no text) are recognized by `scan_info`; `page_images` gives
+//! their page pictures for recognition, and `write_text_book` makes a new reflowable text EPUB from the result.
 
-use super::tagged;
+use super::scan::{PageImage, ScanKind, ScanSource, TextBook};
+use super::tagged::{self, Token};
 use super::xml::{self, Decoded, Doc, Piece, Role};
 use super::{Chapter, Format, Parsed, Unit, UnitKind, WriteOptions, Written};
 use std::collections::{HashMap, HashSet};
@@ -47,6 +51,8 @@ struct Book {
   authors: Vec<String>,
   language: Option<String>,
   warnings: Vec<String>,
+  /// Pages are pictures with next to no text (see `scan_info`).
+  scanned: bool,
 }
 
 pub fn parse(bytes: &[u8]) -> Result<Parsed, String> {
@@ -199,7 +205,21 @@ struct Item {
   props: String,
 }
 
-fn load(bytes: &[u8]) -> Result<Book, String> {
+/// What every reader of an EPUB starts with: the archive, the package document, its manifest and reading order.
+struct Package<'a> {
+  zip: Archive<'a>,
+  names: Names,
+  opf: File,
+  manifest: Vec<Item>,
+  /// The spine's content documents in reading order (the navigation document left out), all in the archive.
+  content: Vec<String>,
+  /// Paths of the navigation document and the NCX, when the archive has them.
+  nav: Option<String>,
+  ncx: Option<String>,
+  warnings: Vec<String>,
+}
+
+fn open(bytes: &[u8]) -> Result<Package<'_>, String> {
   let mut zip =
     ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("Файл EPUB повреждён: не удалось открыть архив ({e})"))?;
   let names = Names::new(&zip);
@@ -245,40 +265,50 @@ fn load(bytes: &[u8]) -> Result<Book, String> {
       })
     })
     .collect();
-  let by_id: HashMap<&str, &Item> = manifest.iter().map(|it| (it.id.as_str(), it)).collect();
-  let spine = od.find(0, "spine");
-  let nav_item = manifest.iter().find(|it| it.props.split_whitespace().any(|p| p == "nav"));
-  let ncx_item = spine
-    .and_then(|s| od.attr(s, "toc"))
-    .and_then(|id| by_id.get(id.trim()).copied())
-    .or_else(|| manifest.iter().find(|it| it.media == "application/x-dtbncx+xml"));
-  let is_html = |it: &Item| {
-    let p = it.path.to_lowercase();
-    matches!(it.media.as_str(), "application/xhtml+xml" | "text/html")
-      || p.ends_with(".xhtml")
-      || p.ends_with(".html")
-      || p.ends_with(".htm")
+  let (content, nav, ncx) = {
+    let by_id: HashMap<&str, &Item> = manifest.iter().map(|it| (it.id.as_str(), it)).collect();
+    let spine = od.find(0, "spine");
+    let nav_item = manifest.iter().find(|it| it.props.split_whitespace().any(|p| p == "nav"));
+    let ncx_item = spine
+      .and_then(|s| od.attr(s, "toc"))
+      .and_then(|id| by_id.get(id.trim()).copied())
+      .or_else(|| manifest.iter().find(|it| it.media == "application/x-dtbncx+xml"));
+    let is_html = |it: &Item| {
+      let p = it.path.to_lowercase();
+      matches!(it.media.as_str(), "application/xhtml+xml" | "text/html")
+        || p.ends_with(".xhtml")
+        || p.ends_with(".html")
+        || p.ends_with(".htm")
+    };
+    let mut content: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    for r in spine.map(|s| od.find_all(s, "itemref")).unwrap_or_default() {
+      let Some(it) = od.attr(r, "idref").and_then(|id| by_id.get(id.trim()).copied()) else { continue };
+      if !is_html(it) || nav_item.is_some_and(|n| n.path == it.path) || !seen.insert(it.path.clone()) {
+        continue;
+      }
+      if names.exact.contains(&it.path) {
+        content.push(it.path.clone());
+      } else {
+        warnings.push(format!("Файл «{}» из списка чтения не найден в архиве — пропущен", it.path));
+      }
+    }
+    let present = |it: Option<&Item>| it.filter(|n| names.exact.contains(&n.path)).map(|n| n.path.clone());
+    (content, present(nav_item), present(ncx_item))
   };
-  let mut content: Vec<String> = Vec::new();
-  let mut seen = HashSet::new();
-  for r in spine.map(|s| od.find_all(s, "itemref")).unwrap_or_default() {
-    let Some(it) = od.attr(r, "idref").and_then(|id| by_id.get(id.trim()).copied()) else { continue };
-    if !is_html(it) || nav_item.is_some_and(|n| n.path == it.path) || !seen.insert(it.path.clone()) {
-      continue;
-    }
-    if names.exact.contains(&it.path) {
-      content.push(it.path.clone());
-    } else {
-      warnings.push(format!("Файл «{}» из списка чтения не найден в архиве — пропущен", it.path));
-    }
-  }
 
   check_drm(&mut zip, &names, &content)?;
+  Ok(Package { zip, names, opf, manifest, content, nav, ncx, warnings })
+}
 
-  // Metadata.
+fn load(bytes: &[u8]) -> Result<Book, String> {
+  let Package { mut zip, names, opf, content, nav, ncx, mut warnings, .. } = open(bytes)?;
+  let od = &opf.doc;
+
+  // Metadata ("und" is the code for "language not known").
   let meta = od.find(0, "metadata").unwrap_or(0);
   let title = od.find(meta, "title").map(|t| od.text(t)).filter(|t| !t.is_empty());
-  let language = od.find(meta, "language").map(|l| od.text(l)).filter(|l| !l.is_empty());
+  let language = od.find(meta, "language").map(|l| od.text(l)).filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("und"));
   let metas = od.find_all(meta, "meta");
   let mut authors = Vec::new();
   for c in od.find_all(meta, "creator") {
@@ -305,12 +335,12 @@ fn load(bytes: &[u8]) -> Result<Book, String> {
   }
 
   // Navigation documents and the chapter titles they give.
-  let nav = match nav_item.filter(|n| names.exact.contains(&n.path)) {
-    Some(n) => Some(load_file(&mut zip, &n.path, Part::Nav)?),
+  let nav = match nav {
+    Some(path) => Some(load_file(&mut zip, &path, Part::Nav)?),
     None => None,
   };
-  let ncx = match ncx_item.filter(|n| names.exact.contains(&n.path)) {
-    Some(n) => Some(load_file(&mut zip, &n.path, Part::Ncx)?),
+  let ncx = match ncx {
+    Some(path) => Some(load_file(&mut zip, &path, Part::Ncx)?),
     None => None,
   };
   let mut labels: HashMap<String, String> = HashMap::new();
@@ -365,17 +395,15 @@ fn load(bytes: &[u8]) -> Result<Book, String> {
   if units.is_empty() {
     warnings.push("В книге не найден текст для перевода".into());
   }
-  // A scan packed into EPUB (pages as pictures, next to no text): only text is translated, so it needs OCR first.
+  // A scan packed into EPUB (pages as pictures, next to no text): its pages are recognized before translation.
   let words: usize = units
     .iter()
     .filter(|u| !matches!(u.kind, UnitKind::Toc | UnitKind::Meta))
     .map(|u| tagged::plain(&u.text).split_whitespace().count())
     .sum();
-  if pictures >= 20 && words < pictures * 15 {
-    warnings.push(format!(
-      "Похоже, это скан: страницы книги — картинки (картинок: {pictures}, слов текста: {words}). Переводится только текст — \
-       сначала распознайте страницы (OCR), например в ABBYY FineReader, и добавьте получившуюся книгу"
-    ));
+  let scanned = pictures >= 20 && words < pictures * 15;
+  if scanned {
+    warnings.push("Эта книга — скан: страницы в ней — картинки. Перед переводом их текст будет распознан".into());
   }
   let chapters = chapters
     .into_iter()
@@ -388,7 +416,7 @@ fn load(bytes: &[u8]) -> Result<Book, String> {
       c
     })
     .collect();
-  Ok(Book { files, units, chapters, title, authors, language, warnings })
+  Ok(Book { files, units, chapters, title, authors, language, warnings, scanned })
 }
 
 /// A chapter being built.
@@ -544,7 +572,7 @@ fn xhtml_kind(doc: &Doc, container: usize) -> UnitKind {
     UnitKind::Note
   } else if marked(&["poem", "verse", "stanza", "poetry"]) {
     UnitKind::Verse
-  } else if named(&["figcaption", "caption", "td", "th", "dt"]) {
+  } else if named(&["figcaption", "caption", "td", "th", "dt"]) || marked(&["caption"]) {
     UnitKind::Caption
   } else {
     UnitKind::Paragraph
@@ -662,6 +690,832 @@ fn rebuild(bytes: &[u8], changed: &HashMap<String, Vec<u8>>) -> Result<Vec<u8>, 
     let _ = w.set_raw_comment(zip.comment().into());
   }
   Ok(w.finish().map_err(err)?.into_inner())
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Scans: EPUBs whose pages are pictures
+
+/// A picture whose shorter side is under this many pixels is a decoration (an ornament, a rule), not a page.
+const MIN_PAGE_SIDE: u32 = 200;
+
+/// An EPUB whose pages are pictures with next to no text (the rule behind `load`'s warning); `None` for a book with
+/// real text, or when no picture is big enough to be a page.
+pub fn scan_info(bytes: &[u8]) -> Option<ScanSource> {
+  let b = load(bytes).ok()?;
+  if !b.scanned {
+    return None;
+  }
+  let pages = page_images(bytes).ok()?.len() as u32;
+  (pages > 0).then_some(ScanSource {
+    kind: ScanKind::EpubImages,
+    pages,
+    title: b.title,
+    authors: b.authors,
+    language: b.language,
+  })
+}
+
+/// The page pictures in reading order: `<img>` and SVG `<image>` of the spine's documents in document order, each
+/// picture once; decorations (shorter side under 200 px) and pictures that cannot be read are left out. Bytes as
+/// stored (PNG, JPEG, GIF, WebP, TIFF, BMP).
+pub fn page_images(bytes: &[u8]) -> Result<Vec<PageImage>, String> {
+  Ok(walk_pages(bytes, false)?.pages)
+}
+
+/// The book's own text in a picture EPUB — what a reader sees besides the page pictures (a page set as text, a
+/// notice) — as units (kinds and tagged text as `parse` gives them; ids 0, 1, 2…, chapter 0), grouped by where it
+/// stands: before the page picture with this index in `page_images` order (its length: after the last one).
+/// Left out: the navigation document, the NCX and the metadata, cover pages, hidden text, and labels and captions
+/// of the page pictures themselves.
+pub fn scan_text(bytes: &[u8]) -> Result<Vec<(u32, Vec<Unit>)>, String> {
+  let mut out: Vec<(u32, Vec<Unit>)> = Vec::new();
+  for (at, unit) in walk_pages(bytes, true)?.text {
+    match out.last_mut() {
+      Some((k, units)) if *k == at => units.push(unit),
+      _ => out.push((at, vec![unit])),
+    }
+  }
+  Ok(out)
+}
+
+/// A cover page with more words than this is a page of the book after all: its text is kept.
+const COVER_PAGE_WORDS: usize = 40;
+
+/// What `walk_pages` finds: the page pictures, and units of text, each with the number of page pictures before it.
+struct Walk {
+  pages: Vec<PageImage>,
+  text: Vec<(u32, Unit)>,
+}
+
+/// The page pictures of an EPUB and (with `with_text`) the text a reader sees around them. One walk for both, so the
+/// numbers always match `page_images`.
+fn walk_pages(bytes: &[u8], with_text: bool) -> Result<Walk, String> {
+  let mut pkg = open(bytes)?;
+  let cover = cover_item(&pkg).map(|it| it.path.clone());
+  let guide_covers: HashSet<String> = {
+    let od = &pkg.opf.doc;
+    let dir = dir_of(&pkg.opf.name);
+    od.find_all(0, "reference")
+      .into_iter()
+      .filter(|&r| od.attr(r, "type").is_some_and(|t| t.trim().eq_ignore_ascii_case("cover")))
+      .filter_map(|r| od.attr(r, "href").and_then(|h| pkg.names.find(&resolve(dir, &h))))
+      .collect()
+  };
+  let mut seen = HashSet::new();
+  let mut pages = Vec::new();
+  let mut text = Vec::new();
+  for path in &pkg.content {
+    let f = load_file(&mut pkg.zip, path, Part::Content)?;
+    let doc = &f.doc;
+    let links = picture_refs(doc, dir_of(path), &pkg.names);
+    let first_page = pages.len();
+    // This document's page pictures (their nodes, in document order).
+    let mut here: Vec<usize> = Vec::new();
+    for (node, name) in &links {
+      if !seen.insert(name.clone()) {
+        continue;
+      }
+      let Ok(data) = read_entry(&mut pkg.zip, name) else { continue };
+      let Some((format, width, height)) = image_header(&data) else { continue };
+      if width.min(height) >= MIN_PAGE_SIDE {
+        pages.push(PageImage { bytes: data, mime: format.to_mime_type().to_string(), width, height });
+        here.push(*node);
+      }
+    }
+    if !with_text {
+      continue;
+    }
+    let mut units: Vec<(u32, Unit)> = Vec::new();
+    for p in xml::segment(doc, &xhtml_role) {
+      if hidden(doc, p.container) || labels_page(doc, &p, &here) {
+        continue;
+      }
+      let at = first_text(doc, &p);
+      let before = here.partition_point(|&n| doc.nodes[n].start < at);
+      let unit = Unit { id: 0, chapter: 0, kind: xhtml_kind(doc, p.container), text: p.text };
+      units.push(((first_page + before) as u32, unit));
+    }
+    // A page that only presents the cover: its few words ("Cover", the title again) are not the book.
+    let cover_page = guide_covers.contains(path)
+      || cover.as_deref() == Some(path.as_str())
+      || (0..doc.nodes.len()).any(|i| {
+        (doc.is(i, "body") || doc.is(i, "section"))
+          && doc.attr(i, "type").is_some_and(|t| t.split_whitespace().any(|w| w == "cover"))
+      })
+      || (!links.is_empty() && links.iter().all(|(_, n)| cover.as_ref() == Some(n)));
+    let words: usize = units.iter().map(|(_, u)| tagged::plain(&u.text).split_whitespace().count()).sum();
+    if !(cover_page && words <= COVER_PAGE_WORDS) {
+      text.extend(units);
+    }
+  }
+  for (k, (_, u)) in text.iter_mut().enumerate() {
+    u.id = k as u32;
+  }
+  Ok(Walk { pages, text })
+}
+
+/// Where a unit's text begins (its start, or the first text after the markup it starts with).
+fn first_text(doc: &Doc, p: &Piece) -> usize {
+  if !doc.src[p.start..].starts_with('<') {
+    return p.start;
+  }
+  let from = doc.nodes.partition_point(|n| n.start < p.start);
+  (from..doc.nodes.len())
+    .take_while(|&i| doc.nodes[i].start < p.end)
+    .find(|&i| doc.nodes[i].kind == xml::Kind::Text && !doc.raw(i).trim().is_empty())
+    .map_or(p.start, |i| doc.nodes[i].start)
+}
+
+/// Whether an element (or one around it) is not shown: `hidden`, `aria-hidden`, `display: none`, the usual classes.
+fn hidden(doc: &Doc, el: usize) -> bool {
+  std::iter::once(el).chain(doc.ancestors(el)).filter(|&e| e != 0).any(|e| {
+    let style: String = doc.attr(e, "style").unwrap_or_default().to_ascii_lowercase().split_whitespace().collect();
+    doc.has_attr(e, "hidden")
+      || doc.attr(e, "aria-hidden").is_some_and(|v| v.trim() == "true")
+      || style.contains("display:none")
+      || style.contains("visibility:hidden")
+      || doc.attr(e, "class").is_some_and(|c| {
+        c.split_whitespace().any(|w| {
+          matches!(w.to_ascii_lowercase().as_str(), "hidden" | "invisible" | "sr-only" | "visually-hidden" | "visuallyhidden")
+        })
+      })
+  })
+}
+
+/// Text that only labels page pictures (`pages`: their nodes): a short run around a page picture ("Page 12"), a
+/// caption of a figure (or block) holding one, a short text marked as a page number.
+fn labels_page(doc: &Doc, p: &Piece, pages: &[usize]) -> bool {
+  let holds = |a: usize, b: usize| pages.iter().any(|&n| (a..b).contains(&doc.nodes[n].start));
+  let short = tagged::plain(&p.text).split_whitespace().count() <= 4;
+  if short && holds(p.start, p.end) {
+    return true;
+  }
+  let chain: Vec<usize> = std::iter::once(p.container).chain(doc.ancestors(p.container)).filter(|&e| e != 0).collect();
+  if short && chain.iter().any(|&e| page_number_marked(doc, e)) {
+    return true;
+  }
+  if !pages.is_empty() && xhtml_kind(doc, p.container) == UnitKind::Caption {
+    let figure = chain.iter().copied().find(|&e| doc.is(e, "figure")).or_else(|| chain.get(1).copied());
+    if let Some(f) = figure {
+      return holds(doc.nodes[f].start, doc.nodes[f].end);
+    }
+  }
+  false
+}
+
+/// Whether an element is marked (class, epub:type, role) as a page number or page break — not a mere page wrapper.
+fn page_number_marked(doc: &Doc, e: usize) -> bool {
+  ["class", "type", "role"].iter().filter_map(|a| doc.attr(e, a)).any(|v| {
+    v.split_whitespace().any(|t| {
+      let t: String = t.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
+      t.starts_with("pagenum") || matches!(t.as_str(), "pageno" | "pagebreak" | "pagelabel" | "folio" | "docpagebreak")
+    })
+  })
+}
+
+/// Archive paths of the pictures a document shows (`<img src>`, SVG `<image href>`) with their nodes, in document
+/// order.
+fn picture_refs(doc: &Doc, dir: &str, names: &Names) -> Vec<(usize, String)> {
+  (0..doc.nodes.len())
+    .filter_map(|i| {
+      let link = if doc.is(i, "img") {
+        doc.attr(i, "src")
+      } else if doc.is(i, "image") {
+        doc.attr(i, "href")
+      } else {
+        None
+      };
+      link.and_then(|l| names.find(&resolve(dir, &l))).map(|path| (i, path))
+    })
+    .collect()
+}
+
+/// The manifest item of the cover: marked "cover-image" (EPUB 3), or named by `<meta name="cover">` (EPUB 2; by id or,
+/// in some books, by path — sometimes a page that shows the picture).
+fn cover_item<'p>(pkg: &'p Package<'_>) -> Option<&'p Item> {
+  let od = &pkg.opf.doc;
+  let named = od
+    .find_all(0, "meta")
+    .into_iter()
+    .find(|&m| od.attr(m, "name").is_some_and(|n| n.trim().eq_ignore_ascii_case("cover")))
+    .and_then(|m| od.attr(m, "content"))
+    .map(|c| c.trim().to_string())
+    .filter(|c| !c.is_empty());
+  pkg.manifest.iter().find(|it| it.props.split_whitespace().any(|p| p == "cover-image")).or_else(|| {
+    let id = named.as_deref()?;
+    pkg.manifest.iter().find(|it| it.id == id).or_else(|| pkg.manifest.iter().find(|it| it.path.ends_with(id)))
+  })
+}
+
+/// The format and size of a picture, from its header (PNG, JPEG, GIF, WebP, TIFF, BMP).
+fn image_header(data: &[u8]) -> Option<(image::ImageFormat, u32, u32)> {
+  let reader = image::ImageReader::new(Cursor::new(data)).with_guessed_format().ok()?;
+  let format = reader.format()?;
+  let (w, h) = reader.into_dimensions().ok()?;
+  Some((format, w, h))
+}
+
+/// The media type of picture bytes: by their signature, else as declared.
+fn picture_mime(data: &[u8], declared: &str) -> String {
+  match image::guess_format(data) {
+    Ok(f) => f.to_mime_type().to_string(),
+    Err(_) => match declared.trim().to_ascii_lowercase().as_str() {
+      "image/jpg" => "image/jpeg".to_string(),
+      d => d.to_string(),
+    },
+  }
+}
+
+/// File extension of the picture types an EPUB may hold (its core media types); `None` for the others.
+fn picture_ext(mime: &str) -> Option<&'static str> {
+  match mime {
+    "image/jpeg" => Some("jpg"),
+    "image/png" => Some("png"),
+    "image/gif" => Some("gif"),
+    "image/webp" => Some("webp"),
+    "image/svg+xml" => Some("svg"),
+    _ => None,
+  }
+}
+
+/// A picture file of the new book.
+struct Media {
+  /// Path under OEBPS/.
+  href: String,
+  mime: String,
+  data: Vec<u8>,
+  /// Width and height, when the header could be read.
+  size: Option<(u32, u32)>,
+}
+
+/// What a chapter of the new book is made of, in reading order.
+enum Block {
+  Heading(u8, String),
+  Para(String),
+  Verse(String),
+  Caption(String),
+  /// A picture (index into the media) and the caption right after it.
+  Figure(usize, Option<String>),
+}
+
+/// The source EPUB's cover picture: the manifest item marked "cover-image" (EPUB 3) or the one `<meta name="cover">`
+/// names (EPUB 2; when that is a page, the picture on it). `Ok(None)` when the source declares no cover, `Err` (a
+/// warning for the user) when the declared one cannot be used.
+fn source_cover(source: &[u8]) -> Result<Option<Media>, String> {
+  let fail = |why: &str| format!("Обложку исходной книги взять не удалось ({why}) — у новой книги её нет");
+  let mut pkg = open(source).map_err(|e| fail(&e))?;
+  let Some((mut path, declared)) = cover_item(&pkg).map(|it| (it.path.clone(), it.media.clone())) else { return Ok(None) };
+  let page = declared.contains("html");
+  if page {
+    // The cover is a page: its first picture.
+    let f = load_file(&mut pkg.zip, &path, Part::Content).map_err(|e| fail(&e))?;
+    path = picture_refs(&f.doc, dir_of(&path), &pkg.names)
+      .into_iter()
+      .next()
+      .map(|(_, p)| p)
+      .ok_or_else(|| fail("на странице обложки нет картинки"))?;
+  }
+  let data = read_entry(&mut pkg.zip, &path).map_err(|e| fail(&e))?;
+  let (data, mime, ext) = epub_picture(data, if page { "" } else { &declared }).map_err(|e| fail(&e))?;
+  let size = image_header(&data).map(|(_, w, h)| (w, h));
+  Ok(Some(Media { href: format!("images/cover.{ext}"), mime, data, size }))
+}
+
+/// Picture bytes as an EPUB may hold them: as they are when their type is one of its core media types, else converted
+/// to PNG (TIFF, BMP) when they can be read. `Err`: why not, for a warning.
+fn epub_picture(data: Vec<u8>, declared: &str) -> Result<(Vec<u8>, String, &'static str), String> {
+  if data.is_empty() {
+    return Err("нет данных".into());
+  }
+  let mime = picture_mime(&data, declared);
+  if let Some(ext) = picture_ext(&mime) {
+    return Ok((data, mime, ext));
+  }
+  let unsupported = || format!("формат «{mime}» не поддерживается в EPUB");
+  let img = image::load_from_memory(&data).map_err(|_| unsupported())?;
+  let mut png = Cursor::new(Vec::new());
+  img.write_to(&mut png, image::ImageFormat::Png).map_err(|_| unsupported())?;
+  Ok((png.into_inner(), "image/png".into(), "png"))
+}
+
+/// Tagged text as XHTML: formatting tags become elements (`f` a span), line breaks `<br/>`; links lose their tag
+/// (their targets are gone) and kept-whole elements (`x`) are dropped. Everything else is escaped text.
+fn inline_html(text: &str) -> String {
+  let mut out = String::with_capacity(text.len() + 16);
+  let mut open: Vec<(u32, &'static str)> = Vec::new();
+  for t in tagged::tokenize(text) {
+    match t {
+      Token::Text(s) => out.push_str(&xml::escape_text(&xml::decode_entities(&s, &mut Vec::new()), &[])),
+      Token::Open(name, n) => {
+        let el = match name.as_str() {
+          "i" => Some("i"),
+          "b" => Some("b"),
+          "u" => Some("u"),
+          "s" => Some("s"),
+          "sup" => Some("sup"),
+          "sub" => Some("sub"),
+          "f" => Some("span"),
+          _ => None,
+        };
+        if let Some(el) = el {
+          out.push_str(&format!("<{el}>"));
+          open.push((n, el));
+        }
+      }
+      Token::Close(_, n) => {
+        // Only the innermost open element closes; anything else was never opened here (or is a stray).
+        if open.last().is_some_and(|o| o.0 == n) {
+          let (_, el) = open.pop().unwrap_or((0, "span"));
+          out.push_str(&format!("</{el}>"));
+        }
+      }
+      Token::Empty(name, _) => {
+        if name == "br" {
+          out.push_str("<br/>");
+        }
+      }
+    }
+  }
+  while let Some((_, el)) = open.pop() {
+    out.push_str(&format!("</{el}>"));
+  }
+  out
+}
+
+/// Text for XML content and double-quoted attribute values.
+fn esc(s: &str) -> String {
+  xml::escape_text(s, &[]).replace('"', "&quot;")
+}
+
+/// The heading of a chapter's notes, in the book's language (none for languages not listed).
+fn notes_title(lang: &str) -> Option<&'static str> {
+  let primary = lang.split(['-', '_']).next().unwrap_or("").to_ascii_lowercase();
+  Some(match primary.as_str() {
+    "ru" => "Примечания",
+    "uk" => "Примітки",
+    "be" => "Заўвагі",
+    "bg" => "Бележки",
+    "sr" => "Напомене",
+    "en" | "fr" => "Notes",
+    "de" => "Anmerkungen",
+    "es" | "pt" => "Notas",
+    "it" => "Note",
+    "pl" => "Przypisy",
+    "cs" | "sk" => "Poznámky",
+    "nl" => "Noten",
+    "sv" | "da" | "nb" | "nn" | "no" => "Noter",
+    "fi" => "Huomautukset",
+    "hu" => "Jegyzetek",
+    "tr" => "Notlar",
+    "zh" => "注释",
+    "ja" => "注",
+    _ => return None,
+  })
+}
+
+/// An XHTML page of the new book.
+fn xhtml_page(lang: &str, title: &str, body_attrs: &str, body: &str) -> String {
+  format!(
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<!DOCTYPE html>\n<html xmlns=\"http://www.w3.org/1999/xhtml\" \
+     xmlns:epub=\"http://www.idpf.org/2007/ops\" xml:lang=\"{l}\" lang=\"{l}\">\n<head>\n<meta charset=\"utf-8\"/>\n\
+     <title>{t}</title>\n<link rel=\"stylesheet\" type=\"text/css\" href=\"style.css\"/>\n</head>\n<body{body_attrs}>\n{body}</body>\n</html>\n",
+    l = esc(lang),
+    t = esc(title)
+  )
+}
+
+fn chapter_body(blocks: &[Block], notes: &[String], media: &[Media], lang: &str) -> String {
+  let mut out = String::new();
+  let mut poem = false;
+  for b in blocks {
+    let verse = matches!(b, Block::Verse(_));
+    if verse != poem {
+      out.push_str(if verse { "<div class=\"poem\">\n" } else { "</div>\n" });
+      poem = verse;
+    }
+    match b {
+      Block::Heading(level, h) => out.push_str(&format!("<h{level}>{h}</h{level}>\n")),
+      Block::Para(h) => out.push_str(&format!("<p>{h}</p>\n")),
+      Block::Verse(h) => out.push_str(&format!("<p class=\"verse\">{h}</p>\n")),
+      Block::Caption(h) => out.push_str(&format!("<p class=\"caption\">{h}</p>\n")),
+      Block::Figure(m, caption) => {
+        out.push_str(&format!("<div class=\"figure\"><img src=\"{}\" alt=\"\"/>", esc(&media[*m].href)));
+        if let Some(c) = caption {
+          out.push_str(&format!("<p class=\"caption\">{c}</p>"));
+        }
+        out.push_str("</div>\n");
+      }
+    }
+  }
+  if poem {
+    out.push_str("</div>\n");
+  }
+  if !notes.is_empty() {
+    out.push_str("<section class=\"notes\" epub:type=\"endnotes\" role=\"doc-endnotes\">\n");
+    if let Some(t) = notes_title(lang) {
+      out.push_str(&format!("<h2>{t}</h2>\n"));
+    }
+    for n in notes {
+      out.push_str(&format!("<p class=\"note\">{n}</p>\n"));
+    }
+    out.push_str("</section>\n");
+  }
+  out
+}
+
+/// A chapter's name in the table of contents. A title that was made from the chapter's opening headings (as
+/// `scan::build_units` makes them) is made again from those headings as written in the new book, so it is
+/// translated too; any other title is used as given.
+fn chapter_label(given: &str, units: &[&Unit], written: &dyn Fn(&Unit) -> String) -> String {
+  let norm = |s: &str| tagged::collapse_space(&tagged::plain(s)).trim().to_string();
+  let join = |a: &str, b: &str| format!("{}. {}", a.trim_end_matches('.'), b);
+  let heads: Vec<&Unit> = units
+    .iter()
+    .copied()
+    .filter(|u| !matches!(u.kind, UnitKind::Header | UnitKind::Toc | UnitKind::Meta | UnitKind::Note))
+    .take_while(|u| u.kind == UnitKind::Heading)
+    .take(2)
+    .collect();
+  let orig: Vec<String> = heads.iter().map(|u| norm(&u.text)).collect();
+  let new: Vec<String> = heads.iter().map(|u| norm(&written(u))).collect();
+  let given = tagged::collapse_space(given).trim().to_string();
+  if heads.len() == 2 && given == join(&orig[0], &orig[1]) {
+    join(&new[0], &new[1])
+  } else if !heads.is_empty() && given == orig[0] {
+    new[0].clone()
+  } else if given.is_empty() {
+    new.first().cloned().unwrap_or_default()
+  } else {
+    given
+  }
+}
+
+const BOOK_CSS: &str = r#"@charset "utf-8";
+
+body {
+  font-family: serif;
+  line-height: 1.45;
+  margin: 0 4%;
+  text-align: justify;
+  -webkit-hyphens: auto;
+  -epub-hyphens: auto;
+  hyphens: auto;
+  orphans: 2;
+  widows: 2;
+}
+
+p {
+  margin: 0;
+  text-indent: 1.5em;
+}
+
+h1, h2 {
+  font-weight: bold;
+  line-height: 1.25;
+  text-align: center;
+  text-indent: 0;
+  -webkit-hyphens: none;
+  -epub-hyphens: none;
+  hyphens: none;
+  page-break-after: avoid;
+  break-after: avoid;
+}
+
+h1 { font-size: 1.6em; margin: 2em 0 1.2em; }
+h2 { font-size: 1.25em; margin: 1.5em 0 0.8em; }
+
+h1 + p, h2 + p, div.figure + p, div.poem + p, p.caption + p { text-indent: 0; }
+
+div.poem { margin: 1em 0 1em 2em; text-align: left; }
+p.verse { text-align: left; text-indent: -1em; padding-left: 1em; }
+
+div.figure {
+  margin: 1em 0;
+  text-align: center;
+  text-indent: 0;
+  page-break-inside: avoid;
+  break-inside: avoid;
+}
+img { max-width: 100%; height: auto; }
+p.caption { margin: 0.4em 0 1em; text-align: center; text-indent: 0; font-size: 0.9em; font-style: italic; }
+
+section.notes {
+  margin-top: 2.5em;
+  padding-top: 0.6em;
+  border-top: 1px solid #999;
+  font-size: 0.88em;
+  line-height: 1.35;
+}
+section.notes h2 { font-size: 1em; text-align: left; margin: 0 0 0.6em; }
+p.note { text-align: left; text-indent: 0; margin: 0 0 0.5em; }
+
+body.cover, div.cover { margin: 0; padding: 0; text-align: center; }
+div.cover svg, div.cover img { max-width: 100%; max-height: 100%; }
+"#;
+
+/// A random (version 4) UUID.
+fn new_uuid() -> String {
+  use std::hash::{BuildHasher, Hasher};
+  let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+  let mut b = [0u8; 16];
+  for (k, chunk) in b.chunks_mut(8).enumerate() {
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(nanos);
+    h.write_usize(k);
+    chunk.copy_from_slice(&h.finish().to_le_bytes());
+  }
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+  format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
+}
+
+/// Year, month, day of a day counted from 1970-01-01 (H. Hinnant's civil_from_days).
+fn civil(days: i64) -> (i64, u32, u32) {
+  let z = days + 719_468;
+  let era = z.div_euclid(146_097);
+  let doe = z.rem_euclid(146_097);
+  let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  let mp = (5 * doy + 2) / 153;
+  let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+  let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+  (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+/// Now, UTC, as dcterms:modified wants it: "2026-10-27T09:41:00Z".
+fn utc_now() -> String {
+  let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+  let (y, m, d) = civil((secs / 86_400) as i64);
+  let t = secs % 86_400;
+  format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", t / 3600, t % 3600 / 60, t % 60)
+}
+
+/// A new, reflowable text EPUB 3 (with an NCX for EPUB 2 readers) from a recognized scan: the units (translated
+/// where there is a translation) in chapters, the kept illustrations, the source EPUB's cover.
+pub fn write_text_book(source: &[u8], book: &TextBook) -> Result<Written, String> {
+  use std::hash::{Hash, Hasher};
+  let mut warnings = Vec::new();
+  let lang = Some(book.language.trim()).filter(|l| !l.is_empty()).unwrap_or("und").to_string();
+  let title = Some(book.title.trim()).filter(|t| !t.is_empty()).unwrap_or("Без названия").to_string();
+  let cover = source_cover(source).unwrap_or_else(|w| {
+    warnings.push(w);
+    None
+  });
+
+  // Pictures: each distinct one stored once (TIFF, BMP as PNG); those the cover already shows are left out.
+  let mut media: Vec<Media> = Vec::new();
+  // Hash of a picture's bytes → (the picture, its media) for those stored.
+  let mut by_hash: HashMap<u64, Vec<(usize, usize)>> = HashMap::new();
+  let mut placed: Vec<Option<usize>> = Vec::with_capacity(book.pictures.len());
+  for (k, p) in book.pictures.iter().enumerate() {
+    if !p.bytes.is_empty() && cover.as_ref().is_some_and(|c| c.data == p.bytes) {
+      placed.push(None);
+      continue;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    p.bytes.hash(&mut h);
+    let key = h.finish();
+    if let Some(&(_, m)) = by_hash.get(&key).and_then(|v| v.iter().find(|&&(k0, _)| book.pictures[k0].bytes == p.bytes)) {
+      placed.push(Some(m));
+      continue;
+    }
+    let (data, mime, ext) = match epub_picture(p.bytes.clone(), &p.mime) {
+      Ok(x) => x,
+      Err(why) => {
+        warnings.push(format!("Иллюстрация {} пропущена: {why}", k + 1));
+        placed.push(None);
+        continue;
+      }
+    };
+    by_hash.entry(key).or_default().push((k, media.len()));
+    placed.push(Some(media.len()));
+    media.push(Media {
+      href: format!("images/picture-{:03}.{ext}", media.len() + 1),
+      mime,
+      data,
+      size: (p.width > 0 && p.height > 0).then_some((p.width, p.height)),
+    });
+  }
+
+  // Where pictures go: after their unit, at the start of their chapter, or (unit not found) at its end.
+  let nch = book.chapters.len().max(1);
+  let known: HashSet<u32> = book.units.iter().map(|u| u.id).collect();
+  let mut at_start: Vec<Vec<usize>> = vec![Vec::new(); nch];
+  let mut at_end: Vec<Vec<usize>> = vec![Vec::new(); nch];
+  let mut after: HashMap<u32, Vec<usize>> = HashMap::new();
+  for (k, p) in book.pictures.iter().enumerate() {
+    let Some(m) = placed[k] else { continue };
+    let ch = (p.chapter as usize).min(nch - 1);
+    match p.after_unit {
+      None => at_start[ch].push(m),
+      Some(u) if known.contains(&u) => after.entry(u).or_default().push(m),
+      Some(_) => {
+        at_end[ch].push(m);
+        warnings.push(format!("Иллюстрация {}: её место в тексте не найдено — она поставлена в конец главы", k + 1));
+      }
+    }
+  }
+  let mut per_chapter: Vec<Vec<&Unit>> = vec![Vec::new(); nch];
+  let mut lost_chapter = 0;
+  for u in book.units {
+    if u.chapter as usize >= nch {
+      lost_chapter += 1;
+    }
+    per_chapter[(u.chapter as usize).min(nch - 1)].push(u);
+  }
+  if lost_chapter > 0 {
+    warnings.push(format!("Фрагменты без главы ({lost_chapter}) поставлены в последнюю главу"));
+  }
+
+  // The chapters' pages.
+  let written = |u: &Unit| -> String {
+    let chosen = xml::translation(book.translations, u.id).unwrap_or(&u.text);
+    tagged::collapse_space(tagged::repair(&u.text, chosen).trim())
+  };
+  let mut pages: Vec<(String, String)> = Vec::new(); // (label, body)
+  for c in 0..nch {
+    let mut blocks: Vec<Block> = at_start[c].iter().map(|&m| Block::Figure(m, None)).collect();
+    let mut notes = Vec::new();
+    let mut headings = 0;
+    for u in &per_chapter[c] {
+      let html = inline_html(&written(u));
+      match u.kind {
+        UnitKind::Heading => {
+          headings += 1;
+          blocks.push(Block::Heading(if headings == 1 { 1 } else { 2 }, html));
+        }
+        UnitKind::Paragraph => blocks.push(Block::Para(html)),
+        UnitKind::Verse => blocks.push(Block::Verse(html)),
+        UnitKind::Caption => {
+          if let Some(Block::Figure(_, caption)) = blocks.last_mut()
+            && caption.is_none()
+          {
+            *caption = Some(html);
+          } else {
+            blocks.push(Block::Caption(html));
+          }
+        }
+        UnitKind::Note => notes.push(html),
+        // Running heads, tables of contents and metadata are not part of the text.
+        UnitKind::Header | UnitKind::Toc | UnitKind::Meta => {}
+      }
+      if let Some(ms) = after.get(&u.id) {
+        blocks.extend(ms.iter().map(|&m| Block::Figure(m, None)));
+      }
+    }
+    blocks.extend(at_end[c].iter().map(|&m| Block::Figure(m, None)));
+    if blocks.is_empty() && notes.is_empty() {
+      continue;
+    }
+    let given = book.chapters.get(c).map_or("", |ch| ch.title.as_str());
+    let mut label = chapter_label(given, &per_chapter[c], &written);
+    if label.is_empty() {
+      label = (pages.len() + 1).to_string();
+    }
+    pages.push((label, chapter_body(&blocks, &notes, &media, &lang)));
+  }
+  if pages.is_empty() {
+    pages.push((title.clone(), format!("<h1>{}</h1>\n", esc(&title))));
+  }
+
+  // The package.
+  let uid = format!("urn:uuid:{}", new_uuid());
+  let file = |k: usize| format!("chapter-{:03}.xhtml", k + 1);
+  let mut manifest = String::new();
+  let mut spine = String::new();
+  manifest.push_str("    <item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/>\n");
+  manifest.push_str("    <item id=\"ncx\" href=\"toc.ncx\" media-type=\"application/x-dtbncx+xml\"/>\n");
+  manifest.push_str("    <item id=\"css\" href=\"style.css\" media-type=\"text/css\"/>\n");
+  let mut cover_page = None;
+  if let Some(c) = &cover {
+    manifest.push_str(&format!(
+      "    <item id=\"cover-image\" href=\"{}\" media-type=\"{}\" properties=\"cover-image\"/>\n",
+      esc(&c.href),
+      esc(&c.mime)
+    ));
+    // A page that shows the cover whole: scaled by SVG when its size is known.
+    let (props, body) = match c.size {
+      Some((w, h)) => (
+        " properties=\"svg\"",
+        format!(
+          "<div class=\"cover\"><svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" \
+           version=\"1.1\" width=\"100%\" height=\"100%\" viewBox=\"0 0 {w} {h}\" preserveAspectRatio=\"xMidYMid meet\">\
+           <image width=\"{w}\" height=\"{h}\" xlink:href=\"{}\"/></svg></div>\n",
+          esc(&c.href)
+        ),
+      ),
+      None => ("", format!("<div class=\"cover\"><img src=\"{}\" alt=\"{}\"/></div>\n", esc(&c.href), esc(&title))),
+    };
+    manifest.push_str(&format!("    <item id=\"cover\" href=\"cover.xhtml\" media-type=\"application/xhtml+xml\"{props}/>\n"));
+    spine.push_str("    <itemref idref=\"cover\"/>\n");
+    cover_page = Some(xhtml_page(&lang, &title, " class=\"cover\" epub:type=\"cover\"", &body));
+  }
+  for k in 0..pages.len() {
+    manifest.push_str(&format!(
+      "    <item id=\"chapter-{:03}\" href=\"{}\" media-type=\"application/xhtml+xml\"/>\n",
+      k + 1,
+      file(k)
+    ));
+    spine.push_str(&format!("    <itemref idref=\"chapter-{:03}\"/>\n", k + 1));
+  }
+  for (k, m) in media.iter().enumerate() {
+    manifest.push_str(&format!(
+      "    <item id=\"picture-{:03}\" href=\"{}\" media-type=\"{}\"/>\n",
+      k + 1,
+      esc(&m.href),
+      esc(&m.mime)
+    ));
+  }
+  let mut meta = format!("    <dc:identifier id=\"bookid\">{uid}</dc:identifier>\n    <dc:title>{}</dc:title>\n", esc(&title));
+  for (k, a) in book.authors.iter().map(|a| a.trim()).filter(|a| !a.is_empty()).enumerate() {
+    meta.push_str(&format!(
+      "    <dc:creator id=\"creator{n}\">{}</dc:creator>\n    <meta refines=\"#creator{n}\" property=\"role\" \
+       scheme=\"marc:relators\">aut</meta>\n",
+      esc(a),
+      n = k + 1
+    ));
+  }
+  meta.push_str(&format!("    <dc:language>{}</dc:language>\n", esc(&lang)));
+  meta.push_str(&format!("    <meta property=\"dcterms:modified\">{}</meta>\n", utc_now()));
+  if cover.is_some() {
+    meta.push_str("    <meta name=\"cover\" content=\"cover-image\"/>\n");
+  }
+  let guide = if cover.is_some() {
+    format!(
+      "  <guide>\n    <reference type=\"cover\" title=\"{t}\" href=\"cover.xhtml\"/>\n    <reference type=\"text\" title=\"{t}\" \
+       href=\"{}\"/>\n  </guide>\n",
+      file(0),
+      t = esc(&title)
+    )
+  } else {
+    String::new()
+  };
+  let opf = format!(
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" \
+     unique-identifier=\"bookid\" xml:lang=\"{l}\">\n  <metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\n{meta}  \
+     </metadata>\n  <manifest>\n{manifest}  </manifest>\n  <spine toc=\"ncx\">\n{spine}  </spine>\n{guide}</package>\n",
+    l = esc(&lang)
+  );
+  let toc_items: String =
+    pages.iter().enumerate().map(|(k, (label, _))| format!("<li><a href=\"{}\">{}</a></li>\n", file(k), esc(label))).collect();
+  let nav = xhtml_page(&lang, &title, "", &format!("<nav epub:type=\"toc\" id=\"toc\">\n<ol>\n{toc_items}</ol>\n</nav>\n"));
+  let points: String = pages
+    .iter()
+    .enumerate()
+    .map(|(k, (label, _))| {
+      format!(
+        "    <navPoint id=\"navpoint-{n}\" playOrder=\"{n}\"><navLabel><text>{}</text></navLabel><content src=\"{}\"/></navPoint>\n",
+        esc(label),
+        file(k),
+        n = k + 1
+      )
+    })
+    .collect();
+  let authors: String = book
+    .authors
+    .iter()
+    .filter(|a| !a.trim().is_empty())
+    .map(|a| format!("  <docAuthor><text>{}</text></docAuthor>\n", esc(a.trim())))
+    .collect();
+  let ncx = format!(
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<ncx xmlns=\"http://www.daisy.org/z3986/2005/ncx/\" version=\"2005-1\" \
+     xml:lang=\"{l}\">\n  <head>\n    <meta name=\"dtb:uid\" content=\"{uid}\"/>\n    <meta name=\"dtb:depth\" content=\"1\"/>\n    \
+     <meta name=\"dtb:totalPageCount\" content=\"0\"/>\n    <meta name=\"dtb:maxPageNumber\" content=\"0\"/>\n  </head>\n  \
+     <docTitle><text>{t}</text></docTitle>\n{authors}  <navMap>\n{points}  </navMap>\n</ncx>\n",
+    l = esc(&lang),
+    t = esc(&title)
+  );
+  let container = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<container version=\"1.0\" \
+                   xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">\n  <rootfiles>\n    <rootfile \
+                   full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/>\n  </rootfiles>\n</container>\n";
+
+  // The archive: "mimetype" first and stored; pictures stored (they are compressed already), the rest deflated.
+  let err = |e: zip::result::ZipError| format!("Не удалось записать EPUB: {e}");
+  let mut w = ZipWriter::new(Cursor::new(Vec::new()));
+  let put = |w: &mut ZipWriter<Cursor<Vec<u8>>>, name: &str, data: &[u8], stored: bool| -> Result<(), String> {
+    let method = if stored { CompressionMethod::Stored } else { CompressionMethod::Deflated };
+    w.start_file(name, zip::write::SimpleFileOptions::default().compression_method(method)).map_err(err)?;
+    w.write_all(data).map_err(|e| format!("Не удалось записать EPUB: {e}"))
+  };
+  put(&mut w, "mimetype", b"application/epub+zip", true)?;
+  put(&mut w, "META-INF/container.xml", container.as_bytes(), false)?;
+  put(&mut w, "OEBPS/content.opf", opf.as_bytes(), false)?;
+  put(&mut w, "OEBPS/toc.ncx", ncx.as_bytes(), false)?;
+  put(&mut w, "OEBPS/nav.xhtml", nav.as_bytes(), false)?;
+  put(&mut w, "OEBPS/style.css", BOOK_CSS.as_bytes(), false)?;
+  if let (Some(c), Some(page)) = (&cover, &cover_page) {
+    put(&mut w, "OEBPS/cover.xhtml", page.as_bytes(), false)?;
+    put(&mut w, &format!("OEBPS/{}", c.href), &c.data, c.mime != "image/svg+xml")?;
+  }
+  for (k, (label, body)) in pages.iter().enumerate() {
+    put(&mut w, &format!("OEBPS/{}", file(k)), xhtml_page(&lang, label, "", body).as_bytes(), false)?;
+  }
+  for m in &media {
+    put(&mut w, &format!("OEBPS/{}", m.href), &m.data, m.mime != "image/svg+xml")?;
+  }
+  let bytes = w.finish().map_err(err)?.into_inner();
+  Ok(Written { bytes, warnings })
 }
 
 #[cfg(test)]
@@ -787,7 +1641,8 @@ mod tests {
   <manifest><item id="p" href="pages.html" media-type="application/xhtml+xml"/></manifest>
   <spine><itemref idref="p"/></spine>
 </package>"#;
-    let body: String = (1..=25).map(|n| format!("<p><img src=\"page-{n}.png\" alt=\"\"/></p>\n")).collect::<String>() + "<p>Printed in a small town.</p>";
+    let body: String = (1..=25).map(|n| format!("<p><img src=\"page-{n}.png\" alt=\"\"/></p>\n")).collect::<String>()
+      + "<p>Printed in a small town.</p>";
     let scan = make_zip(&[
       ("mimetype", b"application/epub+zip"),
       ("META-INF/container.xml", CONTAINER.as_bytes()),
@@ -795,7 +1650,7 @@ mod tests {
       ("OEBPS/pages.html", xhtml("Pages", &body).as_bytes()),
     ]);
     let p = parse(&scan).unwrap();
-    assert!(p.warnings.iter().any(|w| w.contains("скан") && w.contains("картинок: 25")), "{:?}", p.warnings);
+    assert!(p.warnings.iter().any(|w| w.starts_with("Эта книга — скан") && w.contains("будет распознан")), "{:?}", p.warnings);
     // An ordinary book with a picture or two is not a scan.
     assert!(!parse(&epub3()).unwrap().warnings.iter().any(|w| w.contains("скан")));
   }
@@ -1113,5 +1968,396 @@ mod tests {
     assert_eq!(resolve("a/b", "./c.html"), "a/b/c.html");
     assert_eq!(resolve("", "%é%4"), "%é%4");
     assert_eq!(resolve("", "%D0%9A%D0%BE%D1%82.xhtml"), "Кот.xhtml");
+  }
+
+  // --- Scans -----------------------------------------------------------------------------------------------------
+
+  use super::super::scan::Picture;
+  use image::ImageFormat;
+
+  /// A real picture of one colour (shades make the bytes differ).
+  fn picture(w: u32, h: u32, shade: u8, format: ImageFormat) -> Vec<u8> {
+    let img = image::RgbImage::from_pixel(w, h, image::Rgb([shade, shade.wrapping_mul(3), 255 - shade]));
+    let mut out = Cursor::new(Vec::new());
+    img.write_to(&mut out, format).unwrap();
+    out.into_inner()
+  }
+
+  struct Scan {
+    epub: Vec<u8>,
+    cover: Vec<u8>,
+    /// Page pictures in reading order: (bytes, mime, width, height).
+    pages: Vec<(Vec<u8>, &'static str, u32, u32)>,
+  }
+
+  /// A scan packed into EPUB: a cover page (SVG, with the title as text), 21 page pictures in the formats scans come
+  /// in, an ornament repeated on a few pages, one page shown twice, one link in the wrong case; a little real text
+  /// (a contents line, a page set as text, a closing line) and labels of the page pictures that are not the book.
+  fn scan_epub() -> Scan {
+    let cover = picture(300, 420, 10, ImageFormat::Jpeg);
+    let format = |k: usize| match k {
+      7 => (ImageFormat::Gif, "image/gif", "gif"),
+      8 => (ImageFormat::Bmp, "image/bmp", "bmp"),
+      11 => (ImageFormat::Tiff, "image/tiff", "tif"),
+      13 => (ImageFormat::WebP, "image/webp", "webp"),
+      k if k % 5 == 4 => (ImageFormat::Jpeg, "image/jpeg", "jpg"),
+      _ => (ImageFormat::Png, "image/png", "png"),
+    };
+    let pages: Vec<(Vec<u8>, &'static str, u32, u32)> = (0..21usize)
+      .map(|k| {
+        let (f, mime, _) = format(k);
+        let (w, h) = if f == ImageFormat::Jpeg { (320, 450) } else { (300, 420) };
+        (picture(w, h, k as u8 * 9, f), mime, w, h)
+      })
+      .collect();
+    let ext = |k: usize| format(k).2;
+    let ornament = picture(120, 30, 200, ImageFormat::Png);
+    let mut items = String::new();
+    let mut body = String::from("<p class=\"toc\">Contents</p>\n");
+    for (k, (_, media, _, _)) in pages.iter().enumerate() {
+      items.push_str(&format!("<item id=\"p{k}\" href=\"images/page%20{:02}.{}\" media-type=\"{media}\"/>\n", k + 1, ext(k)));
+      // Page 3 is linked in another case; page 2 is shown twice; an ornament ends every fifth page.
+      let href = if k == 2 {
+        format!("../Images/PAGE%20{:02}.{}", k + 1, ext(k))
+      } else {
+        format!("../images/page%20{:02}.{}", k + 1, ext(k))
+      };
+      match k {
+        // Labels of page pictures: a figure caption, a short line next to the picture.
+        4 => body.push_str(&format!(
+          "<figure><img src=\"{href}\" alt=\"\"/><figcaption>Page five of the sketchbook</figcaption></figure>\n"
+        )),
+        5 => body.push_str(&format!("<p id=\"page_6\"><img src=\"{href}\" alt=\"\"/> Page 6</p>\n")),
+        _ => body.push_str(&format!("<p id=\"page_{}\"><img src=\"{href}\" alt=\"\"/></p>\n", k + 1)),
+      }
+      if k == 2 {
+        body.push_str("<p><img src=\"../images/page%2002.png\" alt=\"\"/></p>\n");
+        // A page set as text, between the third and the fourth page pictures; hidden text and a page number.
+        body.push_str(
+          "<div class=\"page\"><h2>Editor's Note</h2>\n<p>This edition keeps the <i>original</i> spelling of every sketch.</p>\n\
+           <p style=\"display: none\">Hidden scanner notes</p>\n<p class=\"pagenum\">Page 3</p></div>\n",
+        );
+      }
+      if k % 5 == 0 && k > 0 {
+        body.push_str("<p><img src=\"../images/ornament.png\" alt=\"\"/></p>\n");
+      }
+    }
+    body.push_str("<p>The end of the sketches.</p>\n");
+    let opf = format!(
+      r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="id">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+    <dc:title>Harbour Sketches</dc:title>
+    <dc:creator opf:role="aut">Ada Quill</dc:creator>
+    <dc:language>en</dc:language>
+    <dc:identifier id="id">urn:uuid:00000000-0000-4000-8000-000000000001</dc:identifier>
+    <meta name="cover" content="cover-img"/>
+  </metadata>
+  <manifest>
+    <item id="titlepage" href="titlepage.xhtml" media-type="application/xhtml+xml"/>
+    <item id="text" href="text/pages.xhtml" media-type="application/xhtml+xml"/>
+    <item id="cover-img" href="images/cover.jpg" media-type="image/jpeg"/>
+    <item id="orn" href="images/ornament.png" media-type="image/png"/>
+{items}  </manifest>
+  <spine><itemref idref="titlepage"/><itemref idref="text"/></spine>
+</package>"#
+    );
+    let titlepage = "<?xml version='1.0' encoding='utf-8'?>\n<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>Cover</title></head>\
+      <body><div><svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" viewBox=\"0 0 300 420\">\
+      <image width=\"300\" height=\"420\" xlink:href=\"images/cover.jpg\"/></svg></div><h1 class=\"title\">Harbour Sketches</h1></body></html>";
+    let text = xhtml("Pages", &body);
+    let names: Vec<String> = (0..pages.len()).map(|k| format!("OEBPS/images/page {:02}.{}", k + 1, ext(k))).collect();
+    let mut files: Vec<(&str, &[u8])> = vec![
+      ("mimetype", b"application/epub+zip"),
+      ("META-INF/container.xml", CONTAINER.as_bytes()),
+      ("OEBPS/content.opf", opf.as_bytes()),
+      ("OEBPS/titlepage.xhtml", titlepage.as_bytes()),
+      ("OEBPS/text/pages.xhtml", text.as_bytes()),
+      ("OEBPS/images/cover.jpg", &cover),
+      ("OEBPS/images/ornament.png", &ornament),
+    ];
+    for (k, n) in names.iter().enumerate() {
+      files.push((n, &pages[k].0));
+    }
+    let epub = make_zip(&files);
+    Scan { epub, cover, pages }
+  }
+
+  #[test]
+  fn scanned_epub_pages_in_reading_order() {
+    let s = scan_epub();
+    let info = scan_info(&s.epub).expect("a scan");
+    assert_eq!(
+      info,
+      ScanSource {
+        kind: ScanKind::EpubImages,
+        pages: 22,
+        title: Some("Harbour Sketches".into()),
+        authors: vec!["Ada Quill".into()],
+        language: Some("en".into()),
+      }
+    );
+    let pages = page_images(&s.epub).unwrap();
+    assert_eq!(pages.len(), 22, "the cover page, 21 pages; the ornament and the repeated page left out");
+    assert_eq!(
+      (pages[0].bytes == s.cover, pages[0].mime.as_str(), pages[0].width, pages[0].height),
+      (true, "image/jpeg", 300, 420)
+    );
+    for (k, (bytes, mime, w, h)) in s.pages.iter().enumerate() {
+      let p = &pages[k + 1];
+      assert!(p.bytes == *bytes, "page {} in order, stored bytes", k + 1);
+      assert_eq!((p.mime.as_str(), p.width, p.height), (*mime, *w, *h));
+    }
+    let warning = parse(&s.epub).unwrap().warnings.into_iter().find(|w| w.contains("скан"));
+    assert_eq!(warning.as_deref(), Some("Эта книга — скан: страницы в ней — картинки. Перед переводом их текст будет распознан"));
+  }
+
+  #[test]
+  fn text_of_a_scan_between_its_pages() {
+    let s = scan_epub();
+    // The cover page's title, the hidden line, the page number and the labels of page pictures are not the book.
+    assert_eq!(
+      scan_text(&s.epub).unwrap(),
+      vec![
+        (1, vec![unit(0, 0, UnitKind::Paragraph, "Contents")]),
+        (
+          4,
+          vec![
+            // Short, but in a page wrapper, not a page number: kept.
+            unit(1, 0, UnitKind::Heading, "Editor's Note"),
+            unit(2, 0, UnitKind::Paragraph, "This edition keeps the <i1>original</i1> spelling of every sketch."),
+          ]
+        ),
+        (22, vec![unit(3, 0, UnitKind::Paragraph, "The end of the sketches.")]),
+      ]
+    );
+    assert_eq!(page_images(&s.epub).unwrap().len(), 22);
+    // A book with real text and no page pictures: all of its text, before "page 0", without navigation or metadata.
+    let text = scan_text(&epub3()).unwrap();
+    assert_eq!(text.len(), 1);
+    assert_eq!(text[0].0, 0);
+    let content = parse(&epub3()).unwrap().units.iter().filter(|u| !matches!(u.kind, UnitKind::Toc | UnitKind::Meta)).count();
+    assert_eq!(text[0].1.len(), content);
+  }
+
+  #[test]
+  fn ordinary_books_are_not_scans() {
+    assert_eq!(scan_info(&epub3()), None);
+    assert_eq!(scan_info(&epub2()), None);
+    // Pictures, but each page also has its text.
+    let mut body = String::new();
+    for k in 0..25 {
+      body.push_str(&format!(
+        "<p><img src=\"../images/page%2001.png\" alt=\"\"/></p><p>Page {k} tells a long story about the sea and the people who \
+         lived by it, the boats they built and the storms they saw.</p>\n"
+      ));
+    }
+    let page = picture(300, 420, 1, ImageFormat::Png);
+    let opf = r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>T</dc:title></metadata>
+<manifest><item id="a" href="text/a.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="a"/></spine></package>"#;
+    let book = make_zip(&[
+      ("mimetype", b"application/epub+zip"),
+      ("META-INF/container.xml", CONTAINER.as_bytes()),
+      ("OEBPS/content.opf", opf.as_bytes()),
+      ("OEBPS/text/a.xhtml", xhtml("a", &body).as_bytes()),
+      ("OEBPS/images/page 01.png", &page),
+    ]);
+    assert_eq!(scan_info(&book), None);
+    assert_eq!(page_images(&book).unwrap().len(), 1);
+  }
+
+  fn unit(id: u32, chapter: u32, kind: UnitKind, text: &str) -> Unit {
+    Unit { id, chapter, kind, text: text.into() }
+  }
+
+  #[test]
+  fn text_book_from_a_scan() {
+    let s = scan_epub();
+    let chapters = vec![Chapter { title: "Chapter One".into() }, Chapter { title: "Chapter Two. The Return".into() }];
+    use UnitKind::*;
+    let units = vec![
+      unit(0, 0, Header, "HARBOUR SKETCHES"),
+      unit(1, 0, Heading, "Chapter One"),
+      unit(2, 0, Paragraph, "The <i1>sea</i1> was calm that morning.<sup2>1</sup2>"),
+      unit(3, 0, Note, "<sup1>1</sup1> The bay, not the open sea."),
+      unit(4, 0, Paragraph, "Gulls cried over the harbour wall."),
+      unit(5, 0, Caption, "A gull above the wall."),
+      unit(6, 0, Verse, "Wind on the water,"),
+      unit(7, 0, Verse, "salt on the stone."),
+      unit(8, 0, Paragraph, "Then the <b1>bell</b1> rang."),
+      unit(9, 1, Heading, "Chapter Two"),
+      unit(10, 1, Heading, "The Return"),
+      unit(11, 1, Paragraph, "He came back<br1/>at dawn with <a2>news</a2> and a <f3>letter</f3><x4/>."),
+      unit(12, 1, Note, "2 Written in pencil."),
+      unit(13, 1, Paragraph, "Nobody spoke of it again."),
+    ];
+    let translations: HashMap<u32, String> = [
+      (0, "МОРСКИЕ ЗАРИСОВКИ"),
+      (1, "Глава первая"),
+      (2, "<i1>Море</i1> было спокойным в то утро.<sup2>1</sup2>"),
+      (4, "Чайки кричали над стеной гавани."),
+      (5, "Чайка над стеной."),
+      (6, "Ветер на воде,"),
+      (8, "Потом зазвонил <b1>колокол</b1> — 1 < 2 & так далее."),
+      (9, "Глава вторая"),
+      (10, "Возвращение"),
+      (11, "Он вернулся<br1/>на рассвете с <a2>вестями</a2> и <f3>письмом</f3><x4/>."),
+      (12, "2 Написано карандашом."),
+      (13, "   "),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k, v.to_string()))
+    .collect();
+    let gull = picture(260, 200, 40, ImageFormat::Png);
+    let boat = picture(240, 240, 90, ImageFormat::Jpeg);
+    let pic = |chapter, after_unit, bytes: &Vec<u8>, mime: &str| Picture {
+      chapter,
+      after_unit,
+      bytes: bytes.clone(),
+      mime: mime.into(),
+      width: 260,
+      height: 200,
+    };
+    let pictures = vec![
+      pic(0, Some(4), &gull, "image/png"),
+      pic(1, None, &boat, "image/jpeg"),
+      // The cover page recognized as a picture: the cover already shows it.
+      pic(0, None, &s.cover, "image/jpeg"),
+      // A place that does not exist: the end of its chapter (the same picture is stored once).
+      pic(0, Some(99), &gull, "image/png"),
+      pic(1, None, &b"II*\x00 not a real tiff".to_vec(), "image/tiff"),
+      // A format EPUB does not take: stored as PNG.
+      pic(1, Some(13), &picture(200, 150, 120, ImageFormat::Bmp), "image/bmp"),
+    ];
+    let book = TextBook {
+      title: "Морские зарисовки".into(),
+      authors: vec!["Ада Квилл".into()],
+      language: "ru".into(),
+      chapters: &chapters,
+      units: &units,
+      translations: &translations,
+      pictures,
+    };
+    let out = write_text_book(&s.epub, &book).unwrap();
+    assert_eq!(
+      out.warnings,
+      vec![
+        "Иллюстрация 5 пропущена: формат «image/tiff» не поддерживается в EPUB",
+        "Иллюстрация 4: её место в тексте не найдено — она поставлена в конец главы",
+      ]
+    );
+
+    // The archive: mimetype first, stored, readable at its fixed offset.
+    let all = entries(&out.bytes);
+    assert_eq!((all[0].0.as_str(), all[0].1), ("mimetype", CompressionMethod::Stored));
+    assert_eq!((&out.bytes[30..38], &out.bytes[38..58]), (&b"mimetype"[..], &b"application/epub+zip"[..]));
+    for (name, _, data) in &all {
+      if [".xhtml", ".opf", ".ncx"].iter().any(|e| name.ends_with(e)) {
+        assert!(well_formed(std::str::from_utf8(data).unwrap()), "{name}");
+      }
+    }
+    let data = |name: &str| all.iter().find(|e| e.0 == name).map(|e| e.2.clone()).unwrap_or_else(|| panic!("no {name}"));
+    let pictures: Vec<&str> = all.iter().map(|e| e.0.as_str()).filter(|n| n.starts_with("OEBPS/images/")).collect();
+    assert_eq!(
+      pictures,
+      vec![
+        "OEBPS/images/cover.jpg",
+        "OEBPS/images/picture-001.png",
+        "OEBPS/images/picture-002.jpg",
+        "OEBPS/images/picture-003.png"
+      ]
+    );
+    assert!(data("OEBPS/images/cover.jpg") == s.cover && data("OEBPS/images/picture-001.png") == gull);
+    let converted = data("OEBPS/images/picture-003.png");
+    assert_eq!(image_header(&converted), Some((ImageFormat::Png, 200, 150)));
+
+    // The cover: the source's, marked for EPUB 3 and EPUB 2, shown first.
+    let opf = entry(&out.bytes, "OEBPS/content.opf");
+    assert!(opf.contains(r#"<item id="cover-image" href="images/cover.jpg" media-type="image/jpeg" properties="cover-image"/>"#));
+    assert!(opf.contains(r#"<meta name="cover" content="cover-image"/>"#));
+    assert!(opf.contains("<spine toc=\"ncx\">\n    <itemref idref=\"cover\"/>\n    <itemref idref=\"chapter-001\"/>"));
+    assert!(
+      regex::Regex::new(
+        r"<dc:identifier id=.bookid.>urn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}<"
+      )
+      .unwrap()
+      .is_match(&opf)
+    );
+    assert!(
+      regex::Regex::new(r#"<meta property="dcterms:modified">\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ</meta>"#).unwrap().is_match(&opf)
+    );
+    let cover = entry(&out.bytes, "OEBPS/cover.xhtml");
+    assert!(cover.contains("viewBox=\"0 0 300 420\"") && cover.contains("xlink:href=\"images/cover.jpg\""));
+
+    // The text as written.
+    let ch1 = entry(&out.bytes, "OEBPS/chapter-001.xhtml");
+    assert!(ch1.contains(
+      "<p>Чайки кричали над стеной гавани.</p>\n<div class=\"figure\"><img src=\"images/picture-001.png\" alt=\"\"/>\
+       <p class=\"caption\">Чайка над стеной.</p></div>\n<div class=\"poem\">\n<p class=\"verse\">Ветер на воде,</p>\n\
+       <p class=\"verse\">salt on the stone.</p>\n</div>\n"
+    ));
+    assert!(ch1.contains("<p>Потом зазвонил <b>колокол</b> — 1 &lt; 2 &amp; так далее.</p>\n<div class=\"figure\"><img src=\"images/picture-001.png\""));
+    assert!(!ch1.contains("ЗАРИСОВКИ") && !ch1.contains("HARBOUR"), "running heads are not text");
+    assert!(ch1.ends_with("<section class=\"notes\" epub:type=\"endnotes\" role=\"doc-endnotes\">\n<h2>Примечания</h2>\n<p class=\"note\"><sup>1</sup> The bay, not the open sea.</p>\n</section>\n</body>\n</html>\n"));
+    let ch2 = entry(&out.bytes, "OEBPS/chapter-002.xhtml");
+    assert!(ch2.contains("<body>\n<div class=\"figure\"><img src=\"images/picture-002.jpg\" alt=\"\"/></div>\n<h1>Глава вторая</h1>\n<h2>Возвращение</h2>\n"));
+    assert!(ch2.contains("<p>Он вернулся<br/>на рассвете с вестями и <span>письмом</span>.</p>"));
+    assert!(ch2.contains(
+      "<p>Nobody spoke of it again.</p>\n<div class=\"figure\"><img src=\"images/picture-003.png\" alt=\"\"/></div>\n"
+    ));
+    assert!(opf.contains(r#"<item id="picture-003" href="images/picture-003.png" media-type="image/png"/>"#));
+
+    // Read back as an EPUB: the units as written, notes at the ends of their chapters.
+    let p = parse(&out.bytes).unwrap();
+    assert_eq!(p.title.as_deref(), Some("Морские зарисовки"));
+    assert_eq!(p.authors, vec!["Ада Квилл"]);
+    assert_eq!(p.language.as_deref(), Some("ru"));
+    let titles: Vec<&str> = p.chapters.iter().map(|c| c.title.as_str()).collect();
+    assert_eq!(titles, vec!["Глава первая", "Глава вторая. Возвращение", "Оглавление"]);
+    let got: Vec<(u32, UnitKind, &str)> = p.units.iter().map(|u| (u.chapter, u.kind, u.text.as_str())).collect();
+    assert_eq!(
+      got,
+      vec![
+        (0, Heading, "Глава первая"),
+        (0, Paragraph, "<i1>Море</i1> было спокойным в то утро.<sup2>1</sup2>"),
+        (0, Paragraph, "Чайки кричали над стеной гавани."),
+        (0, Caption, "Чайка над стеной."),
+        (0, Verse, "Ветер на воде,"),
+        (0, Verse, "salt on the stone."),
+        (0, Paragraph, "Потом зазвонил <b1>колокол</b1> — 1 &lt; 2 & так далее."),
+        (0, Heading, "Примечания"),
+        (0, Note, "<sup1>1</sup1> The bay, not the open sea."),
+        (1, Heading, "Глава вторая"),
+        (1, Heading, "Возвращение"),
+        (1, Paragraph, "Он вернулся<br1/>на рассвете с вестями и <f2>письмом</f2>."),
+        (1, Paragraph, "Nobody spoke of it again."),
+        (1, Heading, "Примечания"),
+        (1, Note, "2 Написано карандашом."),
+        (2, Toc, "Глава первая"),
+        (2, Toc, "Глава вторая. Возвращение"),
+        (2, Toc, "Глава первая"),
+        (2, Toc, "Глава вторая. Возвращение"),
+        (2, Meta, "Морские зарисовки"),
+      ]
+    );
+  }
+
+  #[test]
+  fn tagged_text_to_xhtml() {
+    assert_eq!(
+      inline_html("a <i1>b <b2>c</b2></i1><a3>d</a3><x4/><br5/> &amp; & <f6>e</f6> <u7>u</u7><s8>s</s8><sub9>2</sub9>"),
+      "a <i>b <b>c</b></i>d<br/> &amp; &amp; <span>e</span> <u>u</u><s>s</s><sub>2</sub>"
+    );
+    // Broken nesting never gives broken XHTML.
+    assert_eq!(inline_html("<i1>a <b2>b</i1> c</b2>"), "<i>a <b>b c</b></i>");
+  }
+
+  #[test]
+  fn dates_for_metadata() {
+    assert_eq!(civil(0), (1970, 1, 1));
+    assert_eq!(civil(-1), (1969, 12, 31));
+    assert_eq!(civil(11_016), (2000, 2, 29));
+    assert_eq!(civil(19_000), (2022, 1, 8));
+    assert_eq!(utc_now().len(), 20);
   }
 }

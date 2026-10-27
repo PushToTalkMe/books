@@ -13,7 +13,9 @@ import { DeviceInfo } from './DeviceInfo';
 import { EndpointCard, type ProbeState } from './EndpointCard';
 import { GeneralSection } from './GeneralSection';
 import { ModelAdvice } from './ModelAdvice';
+import { OcrModelSection } from './OcrModelSection';
 import { RolesSection } from './RolesSection';
+import { ScanSection } from './ScanSection';
 import { checkEndpoint, hasErrors, normalise, normaliseEndpoint } from './validate';
 import './settings.css';
 
@@ -74,6 +76,7 @@ export function SettingsPage() {
       translator: drop(d.translator),
       reviewer: drop(d.reviewer),
       editor: drop(d.editor),
+      recognizer: drop(d.recognizer),
     }));
   };
 
@@ -168,6 +171,8 @@ export function SettingsPage() {
       </section>
 
       <RolesSection settings={draft} onChange={(patch) => setDraft((d) => ({ ...d, ...patch }))} />
+      <ScanSection settings={draft} onChange={(patch) => setDraft((d) => ({ ...d, ...patch }))} />
+      <OcrModelSection settings={draft} onChange={(patch) => setDraft((d) => ({ ...d, ...patch }))} />
       <GeneralSection settings={draft} onChange={(patch) => setDraft((d) => ({ ...d, ...patch }))} />
       <ModelAdvice />
       <DeviceInfo />

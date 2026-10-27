@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
-import type { JobStatus, Severity, UnitStatus } from '../api/types';
-import { SEVERITY_LABEL, STATUS_LABEL, UNIT_STATUS_LABEL } from '../lib/labels';
+import type { JobStatus, PageStatus, Severity, StageKey, UnitStatus } from '../api/types';
+import { PAGE_STATUS_LABEL, SEVERITY_LABEL, STATUS_LABEL, UNIT_STATUS_LABEL } from '../lib/labels';
 import type { Tone } from './ProgressBar';
 
 export function Badge({ tone = 'neutral', children, title }: { tone?: Tone; children: ReactNode; title?: string }) {
@@ -20,13 +20,22 @@ export const JOB_TONE: Record<JobStatus, Tone> = {
   error: 'danger',
 };
 
-export function StatusBadge({ status }: { status: JobStatus }) {
+/** `waiting`: what a waiting job asks the user to check. */
+export function StatusBadge({ status, waiting = null }: { status: JobStatus; waiting?: StageKey | null }) {
+  const label =
+    status === 'waiting' ? (waiting === 'ocr' ? 'Ждёт проверки страниц' : waiting === 'glossary' ? 'Ждёт проверки глоссария' : STATUS_LABEL.waiting) : STATUS_LABEL[status];
   return (
     <Badge tone={JOB_TONE[status]}>
       {status === 'running' && <span className="pulse" aria-hidden="true" />}
-      {STATUS_LABEL[status]}
+      {label}
     </Badge>
   );
+}
+
+export const PAGE_TONE: Record<PageStatus, Tone> = { pending: 'neutral', recognized: 'info', corrected: 'accent', checked: 'ok' };
+
+export function PageStatusBadge({ status }: { status: PageStatus }) {
+  return <Badge tone={PAGE_TONE[status]}>{PAGE_STATUS_LABEL[status]}</Badge>;
 }
 
 const UNIT_TONE: Record<UnitStatus, Tone> = {

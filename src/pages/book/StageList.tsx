@@ -3,7 +3,7 @@ import { Icon } from '../../components/Icon';
 import { ProgressBar } from '../../components/ProgressBar';
 import { Spinner } from '../../components/Spinner';
 import { formatInt } from '../../lib/format';
-import { STAGE_HINT, STAGE_LABEL, STAGE_STATE_LABEL, STAGES } from '../../lib/labels';
+import { STAGE_HINT, STAGE_LABEL, STAGE_STATE_LABEL, stagesOf } from '../../lib/labels';
 
 type ViewState = StageInfo['state'] | 'paused';
 
@@ -11,11 +11,13 @@ interface Props {
   stages: StageInfo[];
   status: JobStatus;
   live: JobProgress | undefined;
+  /** Scans start with recognition. */
+  scan: boolean;
 }
 
-export function StageList({ stages, status, live }: Props) {
+export function StageList({ stages, status, live, scan }: Props) {
   const byKey = new Map(stages.map((s) => [s.key, s]));
-  const list: StageInfo[] = STAGES.map((key: StageKey) => byKey.get(key) ?? { key, state: 'pending', done: 0, total: 0 });
+  const list: StageInfo[] = stagesOf(scan).map((key: StageKey) => byKey.get(key) ?? { key, state: 'pending', done: 0, total: 0 });
   const liveStage = live && (live.status === 'running' || live.status === 'paused') ? live.stage : null;
 
   return (

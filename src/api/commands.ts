@@ -2,14 +2,20 @@ import { invoke } from '@tauri-apps/api/core';
 import { inTauri } from '../lib/platform';
 import type {
   Bible,
+  BlockKind,
   Endpoint,
   ExportResult,
   Hardware,
   LogEntry,
+  ModelPull,
+  OcrControlResult,
   ProbeResult,
   Project,
   ProjectOptions,
   ProjectSummary,
+  ScanPage,
+  ScanPageInfo,
+  ServerInfo,
   Settings,
   UnitView,
 } from './types';
@@ -20,6 +26,10 @@ export interface CommandMap {
   settings_save: { args: { settings: Settings }; result: Settings };
   hardware_info: { args: Record<string, never>; result: Hardware };
   llm_probe: { args: { endpoint: Endpoint }; result: ProbeResult };
+  server_models: { args: { endpoint: Endpoint }; result: ServerInfo };
+  model_pull: { args: { endpoint: Endpoint; model: string }; result: ModelPull };
+  model_pull_cancel: { args: { key: string }; result: boolean };
+  model_pulls: { args: Record<string, never>; result: ModelPull[] };
   project_import: { args: { path: string }; result: ProjectSummary };
   project_list: { args: Record<string, never>; result: ProjectSummary[] };
   project_get: { args: { id: string }; result: Project };
@@ -35,6 +45,15 @@ export interface CommandMap {
   project_log: { args: { id: string }; result: LogEntry[] };
   project_export: { args: { id: string; path: string }; result: ExportResult };
   reveal_path: { args: { path: string }; result: void };
+  scan_pages: { args: { id: string }; result: ScanPageInfo[] };
+  scan_page: { args: { id: string; page: number }; result: ScanPage };
+  /** JPEG or PNG bytes. */
+  scan_page_image: { args: { id: string; page: number }; result: ArrayBuffer };
+  scan_block_save: { args: { id: string; page: number; block: number; text: string; kind: BlockKind }; result: ScanPage };
+  scan_page_check: { args: { id: string; page: number; checked: boolean }; result: ScanPage };
+  scan_page_redo: { args: { id: string; page: number }; result: void };
+  ocr_control_ready: { args: { langs: string[] }; result: void };
+  ocr_control_result: { args: { requestId: number; result: OcrControlResult | null; error: string | null }; result: void };
 }
 
 export type CommandName = keyof CommandMap;
@@ -67,6 +86,10 @@ export const api = {
   settingsSave: (settings: Settings) => call('settings_save', { settings }),
   hardwareInfo: () => call('hardware_info', none),
   llmProbe: (endpoint: Endpoint) => call('llm_probe', { endpoint }),
+  serverModels: (endpoint: Endpoint) => call('server_models', { endpoint }),
+  modelPull: (endpoint: Endpoint, model: string) => call('model_pull', { endpoint, model }),
+  modelPullCancel: (key: string) => call('model_pull_cancel', { key }),
+  modelPulls: () => call('model_pulls', none),
   projectImport: (path: string) => call('project_import', { path }),
   projectList: () => call('project_list', none),
   projectGet: (id: string) => call('project_get', { id }),
@@ -83,4 +106,20 @@ export const api = {
   projectLog: (id: string) => call('project_log', { id }),
   projectExport: (id: string, path: string) => call('project_export', { id, path }),
   revealPath: (path: string) => call('reveal_path', { path }),
+  scanPages: (id: string) => call('scan_pages', { id }),
+  scanPage: (id: string, page: number) => call('scan_page', { id, page }),
+  scanPageImage: async (id: string, page: number): Promise<ArrayBuffer> => toArrayBuffer(await call('scan_page_image', { id, page })),
+  scanBlockSave: (id: string, page: number, block: number, text: string, kind: BlockKind) => call('scan_block_save', { id, page, block, text, kind }),
+  scanPageCheck: (id: string, page: number, checked: boolean) => call('scan_page_check', { id, page, checked }),
+  scanPageRedo: (id: string, page: number) => call('scan_page_redo', { id, page }),
+  ocrControlReady: (langs: string[]) => call('ocr_control_ready', { langs }),
+  ocrControlResult: (requestId: number, result: OcrControlResult | null, error: string | null) => call('ocr_control_result', { requestId, result, error }),
 };
+
+/** Raw bytes from the core arrive as an ArrayBuffer (tauri::ipc::Response); tolerate a typed array or a number list too. */
+function toArrayBuffer(data: unknown): ArrayBuffer {
+  if (data instanceof ArrayBuffer) return data;
+  if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice().buffer;
+  if (Array.isArray(data)) return Uint8Array.from(data as number[]).buffer;
+  throw new Error('Ядро вернуло картинку страницы в неожиданном виде.');
+}

@@ -1,9 +1,11 @@
 //! Everything on disk lives in the app's data folder:
 //!   settings.json
 //!   projects/<id>/project.json  source.bin  book.json  work.json  bible.json  log.jsonl
+//!   scans also: ocr.json (the recognized pages), pages/0001.jpg … (the page pictures recognition read)
 //! Files are replaced atomically (written next to the old one, then renamed): a job killed mid-write, or the
 //! power going off after hours of translation, never leaves a broken file behind.
 
+use crate::book::scan::ScanPage;
 use crate::project::{Bible, BookUnits, LogEntry, ProjectMeta, Settings, Work};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -126,6 +128,12 @@ impl Store {
     read_json(&self.file(id, "book.json"))
   }
 
+  /// A scan's units, built from its recognized pages.
+  pub fn save_book(&self, id: &str, book: &BookUnits) -> Result<(), String> {
+    let _g = self.lock.lock().unwrap();
+    write_json(&self.file(id, "book.json"), book)
+  }
+
   pub fn work(&self, id: &str) -> Result<Work, String> {
     read_json(&self.file(id, "work.json"))
   }
@@ -142,6 +150,42 @@ impl Store {
   pub fn save_bible(&self, id: &str, bible: &Bible) -> Result<(), String> {
     let _g = self.lock.lock().unwrap();
     write_json(&self.file(id, "bible.json"), bible)
+  }
+
+  // ------------------------------------------------------------ scans
+
+  /// The recognized pages (empty before recognition).
+  pub fn ocr(&self, id: &str) -> Vec<ScanPage> {
+    read_json(&self.file(id, "ocr.json")).unwrap_or_default()
+  }
+
+  pub fn save_ocr(&self, id: &str, pages: &[ScanPage]) -> Result<(), String> {
+    let _g = self.lock.lock().unwrap();
+    write_json(&self.file(id, "ocr.json"), &pages)
+  }
+
+  fn page_path(&self, id: &str, page: u32, ext: &str) -> PathBuf {
+    self.dir(id).join("pages").join(format!("{:04}.{ext}", page + 1))
+  }
+
+  /// The page picture recognition used (and the review screen shows): bytes and MIME type.
+  pub fn page_image(&self, id: &str, page: u32) -> Option<(Vec<u8>, String)> {
+    for (ext, mime) in [("jpg", "image/jpeg"), ("png", "image/png"), ("gif", "image/gif"), ("webp", "image/webp")] {
+      if let Ok(bytes) = std::fs::read(self.page_path(id, page, ext)) {
+        return Some((bytes, mime.to_string()));
+      }
+    }
+    None
+  }
+
+  pub fn save_page_image(&self, id: &str, page: u32, bytes: &[u8], mime: &str) -> Result<(), String> {
+    let ext = match mime {
+      "image/png" => "png",
+      "image/gif" => "gif",
+      "image/webp" => "webp",
+      _ => "jpg",
+    };
+    write_atomic(&self.page_path(id, page, ext), bytes)
   }
 
   pub fn delete(&self, id: &str) -> Result<(), String> {

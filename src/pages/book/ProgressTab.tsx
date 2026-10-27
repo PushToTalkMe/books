@@ -22,7 +22,7 @@ export const ProgressTab = memo(function ProgressTab({ project, status, live, on
           <h2 id="stages-title" className="card-title">
             Этапы
           </h2>
-          <StageList stages={project.stages} status={status} live={live} />
+          <StageList stages={project.stages} status={status} live={live} scan={project.scan !== null} />
         </section>
 
         {project.warnings.length > 0 && (

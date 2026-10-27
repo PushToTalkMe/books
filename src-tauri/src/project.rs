@@ -2,6 +2,7 @@
 //! unit and what the app learned reading the book (the "bible": synopsis, style guide, glossary).
 //! The shapes here are what the interface sees (src/api/types.ts) and what is kept on disk.
 
+use crate::book::scan::ScanKind;
 use crate::book::{Chapter, Format, Unit, UnitKind};
 use crate::llm::Endpoint;
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,12 @@ pub struct Settings {
   pub reviewer: Option<String>,
   #[serde(default)]
   pub editor: Option<String>,
+  /// The endpoint with a vision model that reads scanned pages.
+  #[serde(default)]
+  pub recognizer: Option<String>,
+  /// Check the recognizer with the built-in Tesseract of the app's window.
+  #[serde(default = "yes")]
+  pub control_ocr: bool,
   #[serde(default = "default_target")]
   pub target_lang: String,
   #[serde(default)]
@@ -27,9 +34,22 @@ fn default_target() -> String {
   "ru".into()
 }
 
+fn yes() -> bool {
+  true
+}
+
 impl Default for Settings {
   fn default() -> Self {
-    Self { endpoints: Vec::new(), translator: None, reviewer: None, editor: None, target_lang: default_target(), font_dir: String::new() }
+    Self {
+      endpoints: Vec::new(),
+      translator: None,
+      reviewer: None,
+      editor: None,
+      recognizer: None,
+      control_ocr: true,
+      target_lang: default_target(),
+      font_dir: String::new(),
+    }
   }
 }
 
@@ -51,6 +71,9 @@ pub struct ProjectOptions {
   pub review: bool,
   pub polish: bool,
   pub pause_for_glossary: bool,
+  /// Scans: stop after recognition for the user to check the pages.
+  #[serde(default = "yes")]
+  pub pause_after_ocr: bool,
   pub chunk_tokens: u32,
   #[serde(default)]
   pub notes: String,
@@ -72,6 +95,7 @@ impl ProjectOptions {
       review: true,
       polish: false,
       pause_for_glossary: false,
+      pause_after_ocr: true,
       chunk_tokens: 1200,
       notes: String::new(),
       translator: None,
@@ -87,7 +111,7 @@ pub enum JobStatus {
   Idle,
   Running,
   Paused,
-  /// Stopped after the glossary for the user to check it.
+  /// Stopped for the user to check something: the recognized pages or the glossary (`ProjectMeta::waiting`).
   Waiting,
   Done,
   Error,
@@ -96,6 +120,8 @@ pub enum JobStatus {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum StageKey {
+  /// Scans only: reading the page pictures.
+  Ocr,
   Analysis,
   Glossary,
   Translate,
@@ -105,12 +131,20 @@ pub enum StageKey {
 }
 
 impl StageKey {
-  pub const ALL: [StageKey; 6] =
-    [StageKey::Analysis, StageKey::Glossary, StageKey::Translate, StageKey::Review, StageKey::Polish, StageKey::Final];
+  pub const ALL: [StageKey; 7] = [
+    StageKey::Ocr,
+    StageKey::Analysis,
+    StageKey::Glossary,
+    StageKey::Translate,
+    StageKey::Review,
+    StageKey::Polish,
+    StageKey::Final,
+  ];
 
   /// Share of the whole job, for the overall progress and the time estimate.
   pub fn weight(self) -> f64 {
     match self {
+      StageKey::Ocr => 0.3,
       StageKey::Analysis => 0.14,
       StageKey::Glossary => 0.04,
       StageKey::Translate => 0.46,
@@ -166,6 +200,17 @@ pub struct ProjectMeta {
   /// Units with a translation; kept here so the library needn't open every book's work file.
   #[serde(default)]
   pub translated: u32,
+  /// Set for a book whose pages are pictures: its units come from recognition (ocr.json).
+  #[serde(default)]
+  pub scan: Option<ScanKind>,
+  #[serde(default)]
+  pub pages: u32,
+  /// With status Waiting: what the user is asked to check (Ocr — the pages, Glossary).
+  #[serde(default)]
+  pub waiting: Option<StageKey>,
+  /// Fingerprint of the recognized pages the current units were built from.
+  #[serde(default)]
+  pub scan_hash: Option<u64>,
 }
 
 impl ProjectMeta {
@@ -183,6 +228,7 @@ impl ProjectMeta {
   pub fn enabled(&self, key: StageKey) -> bool {
     let o = &self.options;
     match key {
+      StageKey::Ocr => self.scan.is_some(),
       StageKey::Analysis | StageKey::Glossary => o.analysis,
       StageKey::Translate => true,
       StageKey::Review => o.review,
@@ -368,6 +414,9 @@ pub struct ProjectSummary {
   pub translated: u32,
   pub words: u64,
   pub error: Option<String>,
+  pub scan: Option<ScanKind>,
+  pub pages: u32,
+  pub waiting: Option<StageKey>,
 }
 
 impl From<&ProjectMeta> for ProjectSummary {
@@ -389,6 +438,9 @@ impl From<&ProjectMeta> for ProjectSummary {
       translated: m.translated,
       words: m.words,
       error: m.error.clone(),
+      scan: m.scan,
+      pages: m.pages,
+      waiting: if m.status == JobStatus::Waiting { m.waiting } else { None },
     }
   }
 }

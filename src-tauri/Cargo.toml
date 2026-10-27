@@ -33,16 +33,16 @@ tokio = { version = "1", features = ["time", "sync", "macros", "rt"] }
 zip = { version = "9.1.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # FB2 files in windows-1251, KOI8-R and other single-byte encodings.
 encoding_rs = "0.8"
-# PDF: text with positions, removing the original text and drawing the translation (Google's PDFium, loaded at run time).
-pdfium-render = { version = "0.9.4", default-features = false, features = ["pdfium_latest", "thread_safe"] }
+# PDF: text with positions, removing the original text and drawing the translation (Google's PDFium, loaded at run time);
+# pages of scans rendered to pictures for recognition.
+pdfium-render = { version = "0.9.4", default-features = false, features = ["pdfium_latest", "thread_safe", "image_latest"] }
+# Page pictures of scans: decoding, cropping illustrations, encoding for the recognizer and the text EPUB.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "tiff", "bmp"] }
 # Glyph widths of the fonts the translation is typeset with in PDF.
 ttf-parser = "0.25"
 regex = "1"
-
-[dev-dependencies]
-# PDF tests make pages with pictures and render them to PNG (only in test builds).
-pdfium-render = { version = "0.9.4", default-features = false, features = ["pdfium_latest", "thread_safe", "image_latest"] }
-image = { version = "0.25", default-features = false, features = ["png"] }
+# Page pictures sent to vision models.
+base64 = "0.22"
 
 # Graphics memory and installed RAM for the model advice in the settings (already used by Tauri itself).
 [target.'cfg(windows)'.dependencies]

@@ -17,6 +17,8 @@ interface Props {
   projectId: string;
   chapters: ChapterInfo[];
   status: JobStatus;
+  /** The job waits for the user to check the glossary. */
+  waiting: boolean;
   /** The job is being started (the continue button in the banner). */
   busy: boolean;
   onContinue: () => void;
@@ -40,7 +42,7 @@ interface EditorProps extends Props {
   onSaved: (b: Bible) => void;
 }
 
-function BibleEditor({ projectId, chapters, status, busy, onContinue, registerPendingSave, bible, onSaved }: EditorProps) {
+function BibleEditor({ projectId, chapters, waiting, busy, onContinue, registerPendingSave, bible, onSaved }: EditorProps) {
   const toast = useToast();
   const serverKey = useMemo(() => JSON.stringify(bible), [bible]);
   const [baseKey, setBaseKey] = useState(serverKey);
@@ -123,7 +125,7 @@ function BibleEditor({ projectId, chapters, status, busy, onContinue, registerPe
 
   return (
     <div className="glossary-tab">
-      {status === 'waiting' && (
+      {waiting && (
         <Notice
           tone="warn"
           title="Перевод ждёт вашей проверки"
@@ -142,7 +144,7 @@ function BibleEditor({ projectId, chapters, status, busy, onContinue, registerPe
           Пока вы редактировали, Folio обновил глоссарий. Можно сохранить свои правки поверх или загрузить новую версию (ваши несохранённые правки пропадут).
         </Notice>
       )}
-      {empty && status !== 'waiting' && (
+      {empty && !waiting && (
         <Notice tone="info" title="Глоссарий ещё не составлен">
           Он появится после этапов «Анализ книги» и «Глоссарий и стиль». Можно заранее добавить имена и термины, которые важно перевести определённым образом.
         </Notice>

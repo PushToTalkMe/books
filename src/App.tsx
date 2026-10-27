@@ -5,6 +5,7 @@ import { startJobEvents } from './hooks/jobEvents';
 import { SettingsProvider } from './hooks/settings';
 import { ToastProvider } from './hooks/toast';
 import { useRoute } from './hooks/useRoute';
+import { startOcrControl } from './ocr/control';
 import { BookPage } from './pages/book/BookPage';
 import { LibraryPage } from './pages/library/LibraryPage';
 import { SettingsPage } from './pages/settings/SettingsPage';
@@ -14,6 +15,8 @@ export function App() {
   const pageKey = route.page === 'book' ? `book:${route.id}` : route.page;
 
   useEffect(() => startJobEvents(), []);
+  // Answers the core's control OCR requests (in a browser, the sample core's).
+  useEffect(() => startOcrControl(), []);
 
   useEffect(() => {
     window.scrollTo(0, 0);

@@ -1,10 +1,11 @@
 //! Page by page: the text objects, the characters PDFium reads from them (with positions), and where the other
-//! objects are. Only horizontal, visible text of page-level objects is taken; text inside form XObjects is counted
-//! but left alone (removing it could change other pages that share the form).
+//! objects are. Only horizontal text of page-level objects is taken — the visible text, or for a scan its OCR
+//! layer (invisible text, or text an opaque picture is drawn over); text inside form XObjects is counted but left
+//! alone (removing it could change other pages that share the form).
 
 use super::fonts::{Class, classify_font};
 use pdfium_render::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -90,6 +91,48 @@ pub struct Doc {
 enum Skip {
   Invisible,
   Rotated,
+  /// Visible text while the OCR layer is read.
+  Other,
+}
+
+/// Which text to read: what is seen on the page, or the OCR layer of a scan (invisible text, or text drawn under
+/// the page picture).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Layer {
+  Visible,
+  Ocr,
+}
+
+/// Whether an object is (or holds) an opaque picture.
+fn opaque_picture(object: &PdfPageObject) -> bool {
+  match object {
+    PdfPageObject::Image(i) => !i.has_transparency(),
+    PdfPageObject::XObjectForm(f) => {
+      !f.has_transparency() && (0..f.len()).any(|i| f.get(i).is_ok_and(|c| c.object_type() == PdfPageObjectType::Image))
+    }
+    _ => false,
+  }
+}
+
+/// Indices of text objects that a later opaque picture covers: the "text under the image" kind of OCR layer.
+pub fn hidden_text(page: &PdfPage) -> HashSet<usize> {
+  let mut texts: Vec<(usize, Rect)> = Vec::new();
+  let mut hidden = HashSet::new();
+  for (i, o) in page.objects().iter().enumerate() {
+    let Ok(b) = o.bounds() else { continue };
+    let r = rect(b.to_rect());
+    if o.object_type() == PdfPageObjectType::Text {
+      texts.push((i, r));
+    } else if opaque_picture(&o) {
+      for (ti, tr) in &texts {
+        let inter = (tr.x1.min(r.x1) - tr.x0.max(r.x0)).max(0.0) * (tr.y1.min(r.y1) - tr.y0.max(r.y0)).max(0.0);
+        if inter >= 0.9 * (tr.width() * tr.height()).max(0.01) {
+          hidden.insert(*ti);
+        }
+      }
+    }
+  }
+  hidden
 }
 
 fn key(r: &Rect) -> [u32; 4] {
@@ -142,15 +185,19 @@ impl FontTable {
 }
 
 pub fn extract(doc: &PdfDocument) -> Doc {
+  extract_layer(doc, Layer::Visible)
+}
+
+pub fn extract_layer(doc: &PdfDocument, layer: Layer) -> Doc {
   let mut fonts = FontTable::default();
   let mut pages = Vec::new();
   for page in doc.pages().iter() {
-    pages.push(extract_page(&page, &mut fonts));
+    pages.push(extract_page(&page, &mut fonts, layer));
   }
   Doc { pages, fonts: fonts.fonts }
 }
 
-fn extract_page(page: &PdfPage, fonts: &mut FontTable) -> Page {
+fn extract_page(page: &PdfPage, fonts: &mut FontTable, layer: Layer) -> Page {
   let (mut width, mut height) = (page.width().value, page.height().value);
   if matches!(page.rotation(), Ok(PdfPageRenderRotation::Degrees90) | Ok(PdfPageRenderRotation::Degrees270)) {
     std::mem::swap(&mut width, &mut height);
@@ -159,6 +206,7 @@ fn extract_page(page: &PdfPage, fonts: &mut FontTable) -> Page {
   let mut by_key: HashMap<[u32; 4], u32> = HashMap::new();
   let mut skipped: HashMap<[u32; 4], Skip> = HashMap::new();
   let mut dups: Vec<(u32, Rect)> = Vec::new();
+  let hidden = hidden_text(page);
 
   for (index, object) in page.objects().iter().enumerate() {
     let Ok(bounds) = object.bounds() else { continue };
@@ -166,8 +214,9 @@ fn extract_page(page: &PdfPage, fonts: &mut FontTable) -> Page {
     match &object {
       PdfPageObject::Text(t) => {
         let k = key(&r);
-        if !t.is_visible() {
-          skipped.insert(k, Skip::Invisible);
+        let ocr = !t.is_visible() || hidden.contains(&index);
+        if ocr != (layer == Layer::Ocr) {
+          skipped.insert(k, if ocr { Skip::Invisible } else { Skip::Other });
           continue;
         }
         let Ok(m) = t.matrix() else { continue };
@@ -233,6 +282,7 @@ fn extract_page(page: &PdfPage, fonts: &mut FontTable) -> Page {
           match k.and_then(|k| skipped.get(&k).copied()) {
             Some(Skip::Invisible) => out.invisible += 1,
             Some(Skip::Rotated) => out.rotated += 1,
+            Some(Skip::Other) => {}
             None => out.foreign += 1,
           }
           continue;

@@ -2,26 +2,39 @@
 // A few sample books in different states; a running job translates units on a timer and emits the same events
 // the core does. Open the page with ?mock=empty to start with no books and no model servers.
 
-import { STAGE_LABEL, STAGES } from '../lib/labels';
+import { STAGE_LABEL, stagesOf } from '../lib/labels';
 import { plainText } from '../lib/tagged';
 import type { CommandHandlers } from './commands';
 import type { EventMap, EventName } from './events';
 import { birdsPool, GENERATED_GLOSSARY, SEEDS, type BookSeed, type ChapterSeed, type Pair } from './mockData';
+import { applyControl, layoutPage, PAGE_H, PAGE_W, pagePicture, recognizedBlocks, SCAN_SEEDS, toBase64, type ScanBookSeed } from './mockScan';
 import type {
   Bible,
+  BlockKind,
   ChapterInfo,
   Endpoint,
+  GlossaryEntry,
   Hardware,
   Issue,
   JobStatus,
   LogEntry,
+  ModelPull,
+  OcrControlResult,
+  PageStatus,
   ProbeResult,
   Project,
   ProjectOptions,
   ProjectSummary,
+  ScanBlock,
+  ScanKind,
+  ScanPage,
+  ScanPageInfo,
+  ServerInfo,
+  ServerModel,
   Settings,
   StageInfo,
   StageKey,
+  UnitKind,
   UnitStatus,
   UnitView,
 } from './types';
@@ -33,6 +46,8 @@ const listeners: { [K in EventName]: Set<Listener<K>> } = {
   'job-progress': new Set(),
   'job-log': new Set(),
   'project-changed': new Set(),
+  'ocr-control-request': new Set(),
+  'model-pull': new Set(),
 };
 
 export const bus = {
@@ -83,6 +98,27 @@ interface MockProject {
   bible: Bible;
   log: LogEntry[];
   timer: ReturnType<typeof setInterval> | null;
+  /** What a waiting job asks the user to check. */
+  waiting: StageKey | null;
+  scan: MockScan | null;
+  /** A page is being recognized right now. */
+  ocrBusy: boolean;
+  /** What the glossary stage "finds" (otherwise a generic sample). */
+  autoGlossary: Omit<GlossaryEntry, 'id'>[] | null;
+}
+
+interface MockScanPage {
+  index: number;
+  status: PageStatus;
+  engine: string;
+  blocks: ScanBlock[];
+  warnings: string[];
+}
+
+interface MockScan {
+  kind: ScanKind;
+  seed: ScanBookSeed;
+  pages: MockScanPage[];
 }
 
 const empty = typeof location !== 'undefined' && new URLSearchParams(location.search).get('mock') === 'empty';
@@ -92,7 +128,7 @@ const HOUR = 60 * MIN;
 const DAY = 24 * HOUR;
 
 let settings: Settings = empty
-  ? { endpoints: [], translator: null, reviewer: null, editor: null, targetLang: 'ru', fontDir: '' }
+  ? { endpoints: [], translator: null, reviewer: null, editor: null, recognizer: null, controlOcr: true, targetLang: 'ru', fontDir: '' }
   : {
       endpoints: [
         {
@@ -119,13 +155,32 @@ let settings: Settings = empty
           parallel: 1,
           thinking: true,
         },
+        {
+          id: 'ep-vision',
+          name: 'Мини-ПК — GLM-OCR',
+          kind: 'ollama',
+          url: 'http://192.168.1.42:11434',
+          model: 'glm-ocr',
+          apiKey: '',
+          contextSize: 16384,
+          temperature: 0.1,
+          parallel: 1,
+          thinking: false,
+        },
       ],
       translator: 'ep-desktop',
       reviewer: 'ep-laptop',
       editor: null,
+      recognizer: 'ep-vision',
+      controlOcr: true,
       targetLang: 'ru',
       fontDir: '',
     };
+
+/** Tesseract languages the window said it can read (ocr_control_ready). */
+let controlLangs: string[] = [];
+let nextRequestId = 1;
+const controlAnswers = new Map<number, (r: { result: OcrControlResult | null; error: string | null }) => void>();
 
 const projects: MockProject[] = [];
 
@@ -149,6 +204,7 @@ function defaultOptions(sourceLang: string, targetLang: string, over: Partial<Pr
     review: true,
     polish: false,
     pauseForGlossary: false,
+    pauseAfterOcr: false,
     chunkTokens: 1200,
     notes: '',
     translator: null,
@@ -173,8 +229,8 @@ function enabled(o: ProjectOptions, key: StageKey): boolean {
   }
 }
 
-function freshStages(o: ProjectOptions): StageInfo[] {
-  return STAGES.map((key) => ({ key, state: enabled(o, key) ? 'pending' : 'skipped', done: 0, total: 0 }));
+function freshStages(o: ProjectOptions, scan = false): StageInfo[] {
+  return stagesOf(scan).map((key) => ({ key, state: enabled(o, key) ? 'pending' : 'skipped', done: 0, total: 0 }));
 }
 
 function chapterUnits(ch: ChapterSeed, ci: number, pool: Pair[]) {
@@ -237,7 +293,178 @@ function build(s: BookSeed, createdAt: number): MockProject {
     },
     log: [],
     timer: null,
+    waiting: null,
+    scan: null,
+    ocrBusy: false,
+    autoGlossary: null,
   };
+}
+
+// ---------------------------------------------------------------- scans
+
+function buildScan(s: ScanBookSeed, createdAt: number): MockProject {
+  const options = defaultOptions(s.sourceLang, s.targetLang, s.options);
+  const pages: MockScanPage[] = s.pages.map((printed, index) => {
+    const status = s.recognized?.[index] ?? 'pending';
+    return {
+      index,
+      status,
+      engine: status === 'pending' ? '' : s.engine,
+      blocks: status === 'pending' ? [] : recognizedBlocks(printed),
+      warnings: index === 3 && status !== 'pending' ? ['Нижняя часть страницы бледная: сноска распознана с низкой уверенностью.'] : [],
+    };
+  });
+  return {
+    id: s.id,
+    title: s.title,
+    authors: s.authors,
+    format: s.format,
+    fileName: s.fileName,
+    createdAt,
+    updatedAt: createdAt,
+    sourceLang: s.sourceLang,
+    targetLang: s.targetLang,
+    status: 'idle',
+    stage: null,
+    error: null,
+    options,
+    stages: freshStages(options, true),
+    warnings: s.scan === 'epubImages' ? ['Все страницы книги — картинки: она будет распознана и сохранена как текстовый EPUB.'] : [],
+    declaredLang: null,
+    detectedLang: s.sourceLang,
+    chapterTitles: [],
+    units: [],
+    words: 0,
+    bible: { synopsis: '', style: '', chapterSummaries: [], glossary: [] },
+    log: [],
+    timer: null,
+    waiting: null,
+    scan: { kind: s.scan, seed: s, pages },
+    ocrBusy: false,
+    autoGlossary: s.glossary,
+  };
+}
+
+const UNIT_OF: Partial<Record<BlockKind, UnitKind>> = {
+  heading: 'heading',
+  paragraph: 'paragraph',
+  verse: 'verse',
+  note: 'note',
+  caption: 'caption',
+  table: 'paragraph',
+  other: 'meta',
+};
+
+/** After the pages are checked: their text becomes the book's units; a heading starts a chapter. */
+function unitsFromPages(p: MockProject): void {
+  if (!p.scan) return;
+  const titles: string[] = [];
+  const units: MockUnit[] = [];
+  let id = 1;
+  for (const page of p.scan.pages) {
+    const printed = layoutPage(p.scan.seed.pages[page.index]);
+    page.blocks.forEach((b, i) => {
+      const kind = UNIT_OF[b.kind];
+      if (!kind || !b.text.trim()) return;
+      if (b.kind === 'heading' || titles.length === 0) titles.push(plainText(b.text));
+      units.push({
+        id: id++,
+        chapter: titles.length - 1,
+        kind,
+        source: b.text,
+        translation: null,
+        status: 'pending',
+        issues: [],
+        locked: false,
+        future: printed[i]?.block.t ?? b.text,
+        futureIssues: [],
+      });
+    });
+  }
+  p.chapterTitles = titles;
+  p.units = units;
+  p.words = units.reduce((n, u) => n + wordCount(u.source), 0);
+}
+
+const scanInfo = (page: MockScanPage): ScanPageInfo => ({
+  index: page.index,
+  status: page.status,
+  blocks: page.blocks.length,
+  flagged: page.blocks.filter((b) => b.flags.length > 0 && !b.edited).length,
+});
+
+function scanPageOf(id: string, index: number): { p: MockProject; page: MockScanPage } {
+  const p = find(id);
+  const page = p.scan?.pages[index];
+  if (!page) throw new Error(p.scan ? `Страницы ${index + 1} нет в книге.` : 'Эта книга — не скан.');
+  return { p, page };
+}
+
+const pageView = (page: MockScanPage): ScanPage => ({
+  index: page.index,
+  width: PAGE_W,
+  height: PAGE_H,
+  status: page.status,
+  engine: page.engine,
+  blocks: clone(page.blocks),
+  warnings: [...page.warnings],
+});
+
+const TESSERACT_LANG: Record<string, string> = { en: 'eng', ru: 'rus', uk: 'ukr', de: 'deu', fr: 'fra', es: 'spa', it: 'ita', pl: 'pol' };
+
+/** Asks the window to read the page with the built-in Tesseract, like the core does; null when it can't or won't. */
+async function controlRead(p: MockProject, page: MockScanPage): Promise<{ result: OcrControlResult | null; error: string | null } | null> {
+  const lang = TESSERACT_LANG[p.options.sourceLang];
+  if (!settings.controlOcr || !lang || !controlLangs.includes(lang) || !p.scan) return null;
+  const png = await pagePicture(`${p.id}:${page.index}`, p.scan.seed.pages[page.index], p.scan.kind !== 'epubImages');
+  const requestId = nextRequestId++;
+  const answer = new Promise<{ result: OcrControlResult | null; error: string | null }>((resolve) => {
+    controlAnswers.set(requestId, resolve);
+    setTimeout(() => {
+      if (controlAnswers.delete(requestId)) resolve({ result: null, error: 'нет ответа за 3 минуты' });
+    }, 180_000);
+  });
+  bus.emit('ocr-control-request', { requestId, image: toBase64(png), mime: 'image/png', langs: lang });
+  return answer;
+}
+
+/** One page through the sample recognizer (and the window's Tesseract). */
+async function recognizePage(p: MockProject, page: MockScanPage): Promise<void> {
+  if (!p.scan) return;
+  await sleep(1200);
+  const printed = p.scan.seed.pages[page.index];
+  page.blocks = recognizedBlocks(printed);
+  page.engine = p.scan.seed.engine;
+  page.warnings = [];
+  page.status = 'recognized';
+  const control = await controlRead(p, page);
+  const n = page.index + 1;
+  if (!control) log(p, 'info', `Страница ${n}: блоков ${page.blocks.length}`);
+  else if (control.result) {
+    const lines = control.result.lines;
+    const avg = lines.length ? Math.round(lines.reduce((s, l) => s + l.confidence, 0) / lines.length) : 0;
+    const differing = applyControl(page.blocks, control.result);
+    log(
+      p,
+      differing ? 'warn' : 'info',
+      `Страница ${n}: блоков ${page.blocks.length}; Tesseract — строк ${lines.length}, уверенность ${avg} %${differing ? `, расходится в ${differing}` : ''}`,
+    );
+  } else {
+    log(p, 'warn', `Страница ${n}: контрольное распознавание не удалось — ${control.error ?? 'без ответа'}`);
+  }
+}
+
+/** Recognition is over: wait for the user's check, or go straight on. */
+function afterOcr(p: MockProject): void {
+  if (p.options.pauseAfterOcr) {
+    stopTimer(p);
+    p.status = 'waiting';
+    p.waiting = 'ocr';
+    log(p, 'info', 'Распознавание закончено. Пауза — проверьте страницы на вкладке «Страницы»');
+  } else {
+    unitsFromPages(p);
+  }
+  changed(p);
 }
 
 function translateUnit(u: MockUnit, status: UnitStatus = 'draft') {
@@ -255,6 +482,7 @@ function setStage(p: MockProject, key: StageKey, state: StageInfo['state'], done
 }
 
 function stageTotal(p: MockProject, key: StageKey): number {
+  if (key === 'ocr') return p.scan?.pages.length ?? 0;
   if (key === 'analysis' || key === 'final') return p.chapterTitles.length;
   if (key === 'glossary') return 3;
   return p.units.length;
@@ -289,6 +517,7 @@ function seedState() {
   // Waiting for the user to check the glossary.
   const salt = build(saltSeed, now - DAY - 3 * HOUR);
   salt.status = 'waiting';
+  salt.waiting = 'glossary';
   salt.stage = 'glossary';
   setStage(salt, 'analysis', 'done');
   setStage(salt, 'glossary', 'done');
@@ -315,7 +544,7 @@ function seedState() {
     }
   });
   lindenau.status = 'done';
-  for (const key of STAGES) setStage(lindenau, key, 'done');
+  for (const key of stagesOf(false)) setStage(lindenau, key, 'done');
   lindenau.updatedAt = now - 2 * DAY;
   addLog(lindenau, 4 * DAY, 'info', 'Книга открыта: 6 глав, PDF 214 страниц');
   addLog(lindenau, 4 * DAY - MIN, 'warn', 'Страницы 3 и 47 — сканы без текстового слоя');
@@ -327,7 +556,24 @@ function seedState() {
   const birds = build(birdsSeed, now - 2 * HOUR);
   addLog(birds, 2 * HOUR, 'info', `Книга открыта: 5 глав, ${birds.units.length} фрагментов`);
 
-  projects.push(almanac, salt, lindenau, birds);
+  // A scan, recognized and waiting for the user to check the pages.
+  const [weatherSeed, lettersSeed] = SCAN_SEEDS;
+  const weather = buildScan(weatherSeed, now - 5 * HOUR);
+  weather.status = 'waiting';
+  weather.waiting = 'ocr';
+  weather.stage = 'ocr';
+  setStage(weather, 'ocr', 'done');
+  weather.updatedAt = now - 3 * HOUR;
+  addLog(weather, 5 * HOUR, 'info', 'Книга открыта: PDF из 8 страниц-картинок, текстового слоя нет');
+  addLog(weather, 5 * HOUR - MIN, 'info', 'Этап «Распознавание»: модель glm-ocr, исправления — gemma3:27b, контроль — Tesseract (eng)');
+  addLog(weather, 4 * HOUR, 'warn', 'Страница 4: нижняя часть бледная, сноска распознана с низкой уверенностью');
+  addLog(weather, 3 * HOUR, 'info', 'Распознавание закончено: 8 страниц, 26 блоков, замечаний — 6. Пауза — проверьте страницы');
+
+  // A scanned EPUB nobody has started yet.
+  const letters = buildScan(lettersSeed, now - 40 * MIN);
+  addLog(letters, 40 * MIN, 'info', 'Книга открыта: EPUB из 5 страниц-картинок — после распознавания станет текстовым EPUB');
+
+  projects.push(almanac, weather, salt, lindenau, letters, birds);
   startTimer(almanac);
 }
 
@@ -344,9 +590,9 @@ function chaptersOf(p: MockProject): ChapterInfo[] {
   return list;
 }
 
-const WEIGHT: Record<StageKey, number> = { analysis: 0.08, glossary: 0.04, translate: 0.58, review: 0.2, polish: 0.07, final: 0.03 };
+const WEIGHT: Record<StageKey, number> = { ocr: 0.15, analysis: 0.08, glossary: 0.04, translate: 0.58, review: 0.2, polish: 0.07, final: 0.03 };
 // Seconds one step of a stage takes on a real server: used for a plausible ETA.
-const STEP_SEC: Record<StageKey, number> = { analysis: 45, glossary: 40, translate: 7, review: 3, polish: 3, final: 25 };
+const STEP_SEC: Record<StageKey, number> = { ocr: 25, analysis: 45, glossary: 40, translate: 7, review: 3, polish: 3, final: 25 };
 
 function progressOf(p: MockProject): number {
   if (p.status === 'done') return 1;
@@ -388,6 +634,9 @@ function summaryOf(p: MockProject): ProjectSummary {
     translated: p.units.filter((u) => u.translation !== null).length,
     words: p.words,
     error: p.error,
+    scan: p.scan?.kind ?? null,
+    pages: p.scan?.pages.length ?? 0,
+    waiting: p.status === 'waiting' ? p.waiting : null,
   };
 }
 
@@ -450,12 +699,14 @@ function emitProgress(p: MockProject) {
 
 function messageOf(p: MockProject, st: StageInfo | undefined): string {
   if (p.status === 'paused') return 'На паузе';
-  if (p.status === 'waiting') return 'Проверьте глоссарий и продолжите';
+  if (p.status === 'waiting') return p.waiting === 'ocr' ? 'Проверьте страницы и продолжите' : 'Проверьте глоссарий и продолжите';
   if (p.status === 'done') return 'Перевод готов';
   if (p.status === 'error') return p.error ?? 'Ошибка';
   if (!st) return '';
   const chapters = p.chapterTitles.length;
   switch (st.key) {
+    case 'ocr':
+      return `Страница ${Math.min(st.done + 1, st.total)} из ${st.total} · распознавание`;
     case 'analysis':
       return `Читаю главу ${Math.min(st.done + 1, chapters)} из ${chapters}`;
     case 'glossary':
@@ -517,6 +768,26 @@ function tick(p: MockProject) {
   p.updatedAt = Date.now();
 
   switch (st.key) {
+    case 'ocr': {
+      if (p.ocrBusy || !p.scan) break; // a page is being read
+      const page = p.scan.pages.find((pg) => pg.status === 'pending');
+      if (!page) {
+        completeStage(p, st);
+        afterOcr(p);
+        break;
+      }
+      p.ocrBusy = true;
+      const stage = st;
+      const scan = p.scan;
+      void recognizePage(p, page).finally(() => {
+        p.ocrBusy = false;
+        stage.done = scan.pages.filter((pg) => pg.status !== 'pending').length;
+        p.updatedAt = Date.now();
+        changed(p);
+        emitProgress(p);
+      });
+      break;
+    }
     case 'analysis': {
       st.done++;
       log(p, 'info', `Глава ${st.done} «${p.chapterTitles[st.done - 1]}»: краткое содержание готово`);
@@ -530,14 +801,16 @@ function tick(p: MockProject) {
       st.done++;
       if (st.done >= st.total) {
         if (!p.bible.glossary.length) {
-          p.bible.glossary = GENERATED_GLOSSARY.map((g, i) => ({ ...g, id: `${p.id}-auto${i + 1}` }));
-          p.bible.synopsis ||= 'Шутливый справочник о вымышленных птицах: где они гнездятся, как звучат и почему их никто не видел.';
-          p.bible.style ||= 'Ироничный научно-популярный тон, короткие главы, серьёзная интонация при несерьёзном предмете.';
+          p.bible.glossary = (p.autoGlossary ?? GENERATED_GLOSSARY).map((g, i) => ({ ...g, id: `${p.id}-auto${i + 1}` }));
+          p.bible.synopsis ||=
+            p.scan?.seed.synopsis ?? 'Шутливый справочник о вымышленных птицах: где они гнездятся, как звучат и почему их никто не видел.';
+          p.bible.style ||= p.scan?.seed.style ?? 'Ироничный научно-популярный тон, короткие главы, серьёзная интонация при несерьёзном предмете.';
         }
         completeStage(p, st);
         if (p.options.pauseForGlossary) {
           stopTimer(p);
           p.status = 'waiting';
+          p.waiting = 'glossary';
           log(p, 'info', `Глоссарий готов: ${p.bible.glossary.length} записей. Пауза — проверьте имена и термины`);
         }
       }
@@ -594,6 +867,8 @@ const MODELS: Record<Endpoint['kind'], { name: string; ctx: number }[]> = {
     { name: 'qwen3:14b', ctx: 40960 },
     { name: 'mistral-small3.2:24b', ctx: 131072 },
     { name: 'aya-expanse:32b', ctx: 8192 },
+    { name: 'glm-ocr', ctx: 16384 },
+    { name: 'qwen3-vl:8b', ctx: 131072 },
   ],
   openai: [
     { name: 'google/gemma-3-27b', ctx: 32768 },
@@ -617,6 +892,130 @@ async function probe(e: Endpoint): Promise<ProbeResult> {
   const model = list.find((m) => m.name === e.model);
   if (!model) return { ...fail(`Модель «${e.model}» не найдена на сервере.`), models };
   return { ok: true, models, contextSize: model.ctx, reply: 'Связь есть. Готов переводить.', ms, error: null };
+}
+
+// ---------------------------------------------------------------- models on the server, downloads
+
+const GB = 1024 ** 3;
+/** Approximate download sizes of the models the mock "library" has; anything else is unknown there. */
+const LIBRARY: Record<string, { size: number; vision: boolean }> = {
+  'glm-ocr': { size: 2.7 * GB, vision: true },
+  'deepseek-ocr': { size: 6.7 * GB, vision: true },
+  'qwen3-vl:4b-instruct': { size: 3.3 * GB, vision: true },
+  'qwen3-vl:8b-instruct': { size: 6.2 * GB, vision: true },
+  'qwen3-vl:32b-instruct': { size: 21 * GB, vision: true },
+  'qwen3.5:9b': { size: 6.6 * GB, vision: true },
+  'gemma4:12b': { size: 8 * GB, vision: true },
+  'qwen2.5vl:7b': { size: 6 * GB, vision: true },
+  'gemma3:12b': { size: 8.2 * GB, vision: true },
+  'gemma3:27b': { size: 17 * GB, vision: true },
+  'mistral-small3.2:24b': { size: 15 * GB, vision: true },
+};
+
+const withTag = (name: string) => (name.slice(name.lastIndexOf('/') + 1).includes(':') ? name : `${name}:latest`);
+
+/** What each mock server has installed, by address. */
+const installed = new Map<string, ServerModel[]>();
+
+function installedOn(url: string): ServerModel[] {
+  const key = url.trim().replace(/\/+$/, '');
+  let list = installed.get(key);
+  if (!list) {
+    const names = key.includes('192.168.1.42') ? ['glm-ocr', 'qwen3:14b'] : MODELS.ollama.map((m) => m.name).filter((n) => n !== 'glm-ocr');
+    list = names.map((n) => {
+      const lib = LIBRARY[n];
+      return { name: withTag(n), size: lib?.size ?? 9 * GB, vision: lib?.vision ?? false, parameters: null, quantization: 'Q4_K_M' };
+    });
+    installed.set(key, list);
+  }
+  return list;
+}
+
+interface MockPull {
+  view: ModelPull;
+  timer: ReturnType<typeof setInterval> | null;
+}
+const pulls = new Map<string, MockPull>();
+
+async function serverModels(e: Endpoint): Promise<ServerInfo> {
+  await sleep(500);
+  if (!/^https?:\/\//i.test(e.url.trim()) || /localhost|127\.0\.0\.1/.test(e.url)) {
+    throw new Error('нет связи с сервером модели (соединение отклонено)');
+  }
+  if (e.kind === 'openai') {
+    return {
+      kind: 'openai',
+      server: 'other',
+      version: null,
+      canPull: false,
+      models: MODELS.openai.map((m) => ({ name: m.name, size: null, vision: m.name.includes('gemma') || m.name.includes('mistral'), parameters: null, quantization: null })),
+    };
+  }
+  return { kind: 'ollama', server: 'ollama', version: '0.40.12', canPull: true, models: clone(installedOn(e.url)) };
+}
+
+function startPull(e: Endpoint, raw: string): ModelPull {
+  const model = raw.trim();
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(model)) throw new Error('Название модели — как в библиотеке Ollama: например, glm-ocr или qwen3-vl:8b.');
+  if (e.kind !== 'ollama') throw new Error('Скачивать модели по команде умеет Ollama.');
+  const server = e.url.trim().replace(/\/+$/, '');
+  const key = `${server}|${model}`;
+  const running = pulls.get(key);
+  if (running?.view.state === 'running') return clone(running.view);
+  const lib = LIBRARY[model] ?? LIBRARY[model.replace(/:latest$/, '')];
+  const now = Date.now();
+  const p: MockPull = {
+    view: { key, server, model, state: 'running', phase: 'start', cancellable: true, completed: 0, total: 0, speed: null, error: null, started: now, updated: now },
+    timer: null,
+  };
+  pulls.set(key, p);
+  const emit = () => bus.emit('model-pull', clone(p.view));
+  emit();
+  let ticks = 0;
+  p.timer = setInterval(() => {
+    ticks++;
+    const v = p.view;
+    v.updated = Date.now();
+    if (ticks === 2 && !lib) {
+      v.state = 'failed';
+      v.error = 'Такой модели нет в библиотеке Ollama — проверьте название.';
+    } else if (v.phase === 'start' && lib) {
+      v.phase = 'download';
+      v.total = lib.size;
+    } else if (v.phase === 'download') {
+      const speed = (90 + rnd() * 60) * 1024 ** 2;
+      v.completed = Math.min(v.total, v.completed + speed / 2);
+      v.speed = speed;
+      if (v.completed >= v.total) {
+        v.phase = 'verify';
+        v.speed = null;
+      }
+    } else if (v.phase === 'verify') {
+      v.phase = 'finish';
+    } else if (v.phase === 'finish') {
+      v.state = 'done';
+      const list = installedOn(server);
+      if (!list.some((m) => m.name === withTag(model))) list.push({ name: withTag(model), size: v.total, vision: lib?.vision ?? null, parameters: null, quantization: null });
+    }
+    if (v.state !== 'running' && p.timer) {
+      clearInterval(p.timer);
+      p.timer = null;
+    }
+    emit();
+  }, 500);
+  return clone(p.view);
+}
+
+function cancelPull(key: string): boolean {
+  const p = pulls.get(key);
+  if (!p || p.view.state !== 'running') return false;
+  if (p.timer) clearInterval(p.timer);
+  p.timer = null;
+  p.view.state = 'cancelled';
+  p.view.speed = null;
+  p.view.updated = Date.now();
+  bus.emit('model-pull', clone(p.view));
+  return true;
 }
 
 const hardware: Hardware = {
@@ -698,6 +1097,21 @@ export const handlers: CommandHandlers = {
   },
   async llm_probe({ endpoint }) {
     return probe(endpoint);
+  },
+  async server_models({ endpoint }) {
+    return serverModels(endpoint);
+  },
+  async model_pull({ endpoint, model }) {
+    await wait();
+    return startPull(endpoint, model);
+  },
+  async model_pull_cancel({ key }) {
+    await wait();
+    return cancelPull(key);
+  },
+  async model_pulls() {
+    await wait();
+    return [...pulls.values()].map((p) => clone(p.view)).sort((a, b) => b.started - a.started);
   },
   async project_import({ path }) {
     return importBook(path);
@@ -791,12 +1205,33 @@ export const handlers: CommandHandlers = {
     if (p.status === 'running') throw new Error('Перевод этой книги уже идёт.');
     if (!settings.endpoints.length) throw new Error('Не настроен сервер моделей. Добавьте его в «Настройках».');
     if (p.status === 'done') throw new Error('Книга уже переведена. Чтобы перевести фрагменты заново, отметьте их на вкладке «Текст».');
-    const wasWaiting = p.status === 'waiting';
+    if (p.scan && !settings.recognizer && p.scan.pages.some((pg) => pg.status === 'pending')) {
+      throw new Error('Не выбран распознаватель: для сканов нужна модель с компьютерным зрением (роль «Распознаватель» в настройках).');
+    }
+    const waitedFor = p.status === 'waiting' ? p.waiting : null;
     const wasIdle = p.status === 'idle';
     p.status = 'running';
     p.error = null;
+    p.waiting = null;
+    if (p.scan) {
+      // Pages sent back for recognition are read first; checked pages become the book's text.
+      const ocr = p.stages.find((s) => s.key === 'ocr');
+      const pending = p.scan.pages.some((pg) => pg.status === 'pending');
+      if (ocr && pending && ocr.state === 'done') ocr.state = 'pending';
+      if (!pending && p.units.length === 0) unitsFromPages(p);
+    }
     if (!p.stages.some((s) => s.state === 'running')) beginNext(p);
-    log(p, 'info', wasWaiting ? 'Глоссарий проверен — продолжаю перевод' : wasIdle ? 'Перевод запущен' : 'Продолжаю с места остановки');
+    log(
+      p,
+      'info',
+      waitedFor === 'ocr'
+        ? 'Страницы проверены — продолжаю'
+        : waitedFor === 'glossary'
+          ? 'Глоссарий проверен — продолжаю перевод'
+          : wasIdle
+            ? 'Работа запущена'
+            : 'Продолжаю с места остановки',
+    );
     startTimer(p);
     emitProgress(p);
   },
@@ -829,6 +1264,61 @@ export const handlers: CommandHandlers = {
   },
   async reveal_path() {
     await wait();
+  },
+  async scan_pages({ id }) {
+    await wait();
+    const p = find(id);
+    if (!p.scan) throw new Error('Эта книга — не скан.');
+    return p.scan.pages.map(scanInfo);
+  },
+  async scan_page({ id, page }) {
+    await wait();
+    return pageView(scanPageOf(id, page).page);
+  },
+  async scan_page_image({ id, page }) {
+    const { p, page: pg } = scanPageOf(id, page);
+    if (!p.scan) throw new Error('Эта книга — не скан.');
+    return pagePicture(`${p.id}:${pg.index}`, p.scan.seed.pages[pg.index], p.scan.kind !== 'epubImages');
+  },
+  async scan_block_save({ id, page, block, text, kind }) {
+    await wait();
+    const { p, page: pg } = scanPageOf(id, page);
+    const b = pg.blocks.find((x) => x.id === block);
+    if (!b) throw new Error('Блок не найден — возможно, страницу распознали заново.');
+    b.text = text;
+    b.kind = kind;
+    b.edited = true;
+    if (pg.status !== 'checked') pg.status = 'corrected';
+    p.updatedAt = Date.now();
+    return pageView(pg);
+  },
+  async scan_page_check({ id, page, checked }) {
+    await wait();
+    const { p, page: pg } = scanPageOf(id, page);
+    if (pg.status === 'pending') throw new Error('Страница ещё не распознана.');
+    pg.status = checked ? 'checked' : pg.blocks.some((b) => b.edited) ? 'corrected' : 'recognized';
+    p.updatedAt = Date.now();
+    return pageView(pg);
+  },
+  async scan_page_redo({ id, page }) {
+    await wait();
+    const { p, page: pg } = scanPageOf(id, page);
+    pg.status = 'pending';
+    pg.blocks = [];
+    pg.engine = '';
+    pg.warnings = [];
+    p.updatedAt = Date.now();
+    log(p, 'info', `Страница ${page + 1} будет распознана заново`);
+    changed(p);
+  },
+  async ocr_control_ready({ langs }) {
+    controlLangs = [...langs];
+  },
+  async ocr_control_result({ requestId, result, error }) {
+    const resolve = controlAnswers.get(requestId);
+    if (!resolve) throw new Error(`Запрос контрольного распознавания ${requestId} не ждут.`);
+    controlAnswers.delete(requestId);
+    resolve({ result, error });
   },
 };
 

@@ -1,9 +1,12 @@
 import type {
+  BlockKind,
   EntryKind,
   Format,
   Gender,
   JobStatus,
+  PageStatus,
   Quality,
+  ScanKind,
   Severity,
   StageKey,
   StageState,
@@ -19,14 +22,17 @@ export const STATUS_LABEL: Record<JobStatus, string> = {
   idle: 'Не начат',
   running: 'В работе',
   paused: 'На паузе',
-  waiting: 'Ждёт проверки глоссария',
+  waiting: 'Ждёт проверки',
   done: 'Готово',
   error: 'Ошибка',
 };
 
-export const STAGES: readonly StageKey[] = ['analysis', 'glossary', 'translate', 'review', 'polish', 'final'];
+/** In order; 'ocr' exists only for scans. */
+export const STAGES: readonly StageKey[] = ['ocr', 'analysis', 'glossary', 'translate', 'review', 'polish', 'final'];
+export const stagesOf = (scan: boolean): readonly StageKey[] => (scan ? STAGES : STAGES.filter((s) => s !== 'ocr'));
 
 export const STAGE_LABEL: Record<StageKey, string> = {
+  ocr: 'Распознавание',
   analysis: 'Анализ книги',
   glossary: 'Глоссарий и стиль',
   translate: 'Перевод',
@@ -36,6 +42,7 @@ export const STAGE_LABEL: Record<StageKey, string> = {
 };
 
 export const STAGE_HINT: Record<StageKey, string> = {
+  ocr: 'Модель с компьютерным зрением читает картинки страниц, встроенный Tesseract перепроверяет, текстовая модель исправляет ошибки',
   analysis: 'Чтение всей книги: краткое содержание глав, персонажи, имена и термины',
   glossary: 'Единый перевод имён и терминов, стиль и манера повествования',
   translate: 'Перевод фрагмент за фрагментом с учётом контекста книги',
@@ -107,6 +114,42 @@ export const GENDER_TITLE: Record<Gender, string> = {
   f: 'женский род',
   n: 'средний род',
   pl: 'только множественное число',
+};
+
+// ---------------------------------------------------------------- scans
+
+export const SCAN_LABEL = 'Скан';
+export const SCAN_KIND_LABEL: Record<ScanKind, string> = {
+  pdfImages: 'PDF из картинок страниц',
+  pdfOcrLayer: 'PDF из картинок с текстовым слоем',
+  epubImages: 'EPUB из картинок страниц',
+};
+/** What becomes of the book: shown next to the «Скан» badge. */
+export const SCAN_RESULT: Record<ScanKind, string> = {
+  pdfImages: 'перевод ляжет поверх картинок страниц',
+  pdfOcrLayer: 'перевод ляжет поверх картинок страниц',
+  epubImages: 'станет текстовым EPUB',
+};
+
+export const PAGE_STATUS_LABEL: Record<PageStatus, string> = {
+  pending: 'ожидает',
+  recognized: 'распознана',
+  corrected: 'исправлена',
+  checked: 'проверена',
+};
+
+export const BLOCK_KINDS: readonly BlockKind[] = ['heading', 'paragraph', 'verse', 'note', 'caption', 'header', 'pageNumber', 'picture', 'table', 'other'];
+export const BLOCK_KIND_LABEL: Record<BlockKind, string> = {
+  heading: 'Заголовок',
+  paragraph: 'Абзац',
+  verse: 'Стихи',
+  note: 'Сноска',
+  caption: 'Подпись',
+  header: 'Колонтитул',
+  pageNumber: 'Номер страницы',
+  picture: 'Иллюстрация',
+  table: 'Таблица',
+  other: 'Другое',
 };
 
 export const QUALITY_LABEL: Record<Quality, string> = { fast: 'Быстро', standard: 'Стандарт', best: 'Максимум' };

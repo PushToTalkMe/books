@@ -1,19 +1,19 @@
 import type { ProjectSummary } from '../../api/types';
-import { JOB_TONE, StatusBadge } from '../../components/Badge';
+import { Badge, JOB_TONE, StatusBadge } from '../../components/Badge';
 import { IconButton } from '../../components/Button';
 import { ProgressBar } from '../../components/ProgressBar';
 import { href } from '../../hooks/useRoute';
 import { formatDateTime, formatInt, formatPercent, formatRelative } from '../../lib/format';
-import { FORMAT_LABEL, STAGE_LABEL } from '../../lib/labels';
+import { FORMAT_LABEL, SCAN_KIND_LABEL, SCAN_LABEL, SCAN_RESULT, STAGE_LABEL } from '../../lib/labels';
 import { languageName } from '../../lib/languages';
-import { plural, W } from '../../lib/plural';
+import { count, plural, W } from '../../lib/plural';
 
 function stageLine(b: ProjectSummary): string {
   switch (b.status) {
     case 'idle':
       return b.translated > 0 ? 'Остановлен' : 'Перевод не начат';
     case 'waiting':
-      return 'Проверьте глоссарий';
+      return b.waiting === 'ocr' ? 'Проверьте страницы' : 'Проверьте глоссарий';
     case 'done':
       return 'Перевод готов';
     case 'error':
@@ -25,14 +25,20 @@ function stageLine(b: ProjectSummary): string {
 
 export function BookCard({ book: b, onDelete }: { book: ProjectSummary; onDelete: () => void }) {
   const running = b.status === 'running';
+  const beforeText = b.scan !== null && b.units === 0;
   return (
     <article className={`book-card status-${b.status}`}>
       <div className="book-card-top">
         <span className="format-badge">{FORMAT_LABEL[b.format]}</span>
+        {b.scan && (
+          <Badge tone="info" title={`${SCAN_KIND_LABEL[b.scan]}: ${SCAN_RESULT[b.scan]}`}>
+            {SCAN_LABEL}
+          </Badge>
+        )}
         <span className="book-langs" title={`${languageName(b.sourceLang)} → ${languageName(b.targetLang)}`}>
           {b.sourceLang} → {b.targetLang}
         </span>
-        <StatusBadge status={b.status} />
+        <StatusBadge status={b.status} waiting={b.waiting} />
       </div>
 
       <h2 className="book-card-title">
@@ -47,7 +53,7 @@ export function BookCard({ book: b, onDelete }: { book: ProjectSummary; onDelete
         <div className="book-card-meta">
           <span className={b.status === 'error' ? 'text-danger clamp-1' : 'clamp-1'}>{stageLine(b)}</span>
           <span className="nowrap">
-            {formatInt(b.translated)} / {formatInt(b.units)} {plural(b.units, W.unit)}
+            {beforeText ? `${count(b.pages, W.page)} · текст после распознавания` : `${formatInt(b.translated)} / ${formatInt(b.units)} ${plural(b.units, W.unit)}`}
           </span>
         </div>
       </div>

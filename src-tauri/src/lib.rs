@@ -2,6 +2,7 @@ mod book;
 mod commands;
 mod hardware;
 mod llm;
+mod models;
 mod pipeline;
 mod project;
 mod store;
@@ -24,6 +25,10 @@ pub fn run() {
       commands::settings_get,
       commands::settings_save,
       commands::llm_probe,
+      commands::server_models,
+      commands::model_pull,
+      commands::model_pull_cancel,
+      commands::model_pulls,
       commands::project_import,
       commands::project_list,
       commands::project_get,
@@ -38,7 +43,15 @@ pub fn run() {
       commands::job_pause,
       commands::project_log,
       commands::project_export,
-      commands::reveal_path
+      commands::reveal_path,
+      commands::scan_pages,
+      commands::scan_page,
+      commands::scan_page_image,
+      commands::scan_block_save,
+      commands::scan_page_check,
+      commands::scan_page_redo,
+      commands::ocr_control_ready,
+      commands::ocr_control_result
     ])
     .setup(|app| {
       if cfg!(debug_assertions) {
@@ -53,7 +66,12 @@ pub fn run() {
           let _ = store.save_meta(&meta);
         }
       }
-      app.manage(AppState { store, jobs: Arc::new(Jobs::default()) });
+      app.manage(AppState {
+        store,
+        jobs: Arc::new(Jobs::default()),
+        control: Arc::new(pipeline::control::ControlOcr::default()),
+        pulls: Arc::new(models::Pulls::default()),
+      });
       Ok(())
     })
     .build(tauri::generate_context!())

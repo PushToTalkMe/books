@@ -527,8 +527,16 @@ fn para_align(ls: &[Line], lines: &[usize], frame: (f32, f32), block_justified: 
 
 // ---------------------------------------------------------------------------------------------------------------
 
-/// `breaks`: pages where the outline starts a chapter; no paragraph goes on across them.
-pub fn analyze(doc: &Doc, breaks: &BTreeSet<usize>) -> Book {
+/// Lines and paragraphs of every page, with what the later stages need.
+struct Prepared {
+  lines: Vec<Vec<Line>>,
+  paras: Vec<Vec<Para>>,
+  vocab: HashSet<String>,
+  indent_style: bool,
+  doc_bottom: Option<f32>,
+}
+
+fn prepare(doc: &Doc) -> Prepared {
   let lines: Vec<Vec<Line>> = doc.pages.iter().map(|p| build_lines(p, doc)).collect();
   let headers = find_headers(doc, &lines);
   let mut blocks: Vec<Vec<Block>> = lines.iter().zip(&headers).map(|(ls, h)| build_blocks(ls, h)).collect();
@@ -754,6 +762,76 @@ pub fn analyze(doc: &Doc, breaks: &BTreeSet<usize>) -> Book {
     }
   }
   let indent_style = inner > 0 && inner_indented * 2 >= inner;
+  Prepared { lines, paras, vocab, indent_style, doc_bottom }
+}
+
+/// One paragraph of a page as it stands (not joined with its continuation on the next page).
+#[derive(Clone, Debug)]
+pub struct PagePara {
+  pub kind: UnitKind,
+  /// No letters, only digits: a page number.
+  pub number: bool,
+  /// Tagged text (plain digits and signs when it has no letters).
+  pub text: String,
+  pub x0: f32,
+  pub x1: f32,
+  pub top: f32,
+  pub bottom: f32,
+  pub leading: f32,
+  pub align: Align,
+  /// The paragraph's main style (what its tags are relative to).
+  pub bold: bool,
+  pub italic: bool,
+}
+
+/// Paragraphs of every page in reading order, each on its own (the invisible text layer of a scan becomes
+/// recognized blocks this way).
+pub fn page_paras(doc: &Doc) -> Vec<Vec<PagePara>> {
+  let Prepared { lines, paras, vocab, .. } = prepare(doc);
+  let mut out = Vec::new();
+  for (p, ps) in paras.iter().enumerate() {
+    let ls = &lines[p];
+    let mut page = Vec::new();
+    for (i, pa) in ps.iter().enumerate() {
+      let (x0, x1) = pa.lines.iter().fold((f32::MAX, f32::MIN), |(a, b), &l| (a.min(ls[l].x0), b.max(ls[l].x1)));
+      let first = &ls[pa.lines[0]];
+      let last = &ls[*pa.lines.last().unwrap()];
+      let (text, number, bold, italic) = match build_text(doc, &lines, &paras, &[(p, i)], &vocab) {
+        Some((t, base, _)) => {
+          let f = &doc.fonts[base.font as usize];
+          (t, false, f.bold, f.italic)
+        }
+        None => {
+          let t: String = pa.lines.iter().map(|&l| ls[l].text.as_str()).collect::<Vec<_>>().join(" ");
+          let digits = t.chars().any(|c| c.is_ascii_digit()) && t.chars().all(|c| c.is_ascii_digit() || !c.is_alphanumeric());
+          (tagged::escape(t.trim()), digits, false, false)
+        }
+      };
+      if text.trim().is_empty() {
+        continue;
+      }
+      page.push(PagePara {
+        kind: pa.kind,
+        number,
+        text,
+        x0,
+        x1,
+        top: first.top(),
+        bottom: last.base - 0.25 * last.size,
+        leading: pa.leading.max(pa.size),
+        align: pa.align,
+        bold,
+        italic,
+      });
+    }
+    out.push(page);
+  }
+  out
+}
+
+/// `breaks`: pages where the outline starts a chapter; no paragraph goes on across them.
+pub fn analyze(doc: &Doc, breaks: &BTreeSet<usize>) -> Book {
+  let Prepared { lines, paras, vocab, indent_style, doc_bottom } = prepare(doc);
 
   // Groups: a paragraph cut by a column or page end continues in the next body block.
   let mut groups: Vec<Vec<(usize, usize)>> = Vec::new();
