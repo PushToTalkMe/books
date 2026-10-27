@@ -325,8 +325,10 @@ fn load(bytes: &[u8]) -> Result<Book, String> {
   let mut files = Vec::new();
   let mut units: Vec<Unit> = Vec::new();
   let mut chapters: Vec<Acc> = Vec::new();
+  let mut pictures = 0;
   for path in &content {
     let mut f = load_file(&mut zip, path, Part::Content)?;
+    pictures += f.doc.find_all(0, "img").len() + f.doc.find_all(0, "image").len();
     let mut first = true;
     for p in xml::segment(&f.doc, &xhtml_role) {
       let kind = xhtml_kind(&f.doc, p.container);
@@ -362,6 +364,18 @@ fn load(bytes: &[u8]) -> Result<Book, String> {
   }
   if units.is_empty() {
     warnings.push("В книге не найден текст для перевода".into());
+  }
+  // A scan packed into EPUB (pages as pictures, next to no text): only text is translated, so it needs OCR first.
+  let words: usize = units
+    .iter()
+    .filter(|u| !matches!(u.kind, UnitKind::Toc | UnitKind::Meta))
+    .map(|u| tagged::plain(&u.text).split_whitespace().count())
+    .sum();
+  if pictures >= 20 && words < pictures * 15 {
+    warnings.push(format!(
+      "Похоже, это скан: страницы книги — картинки (картинок: {pictures}, слов текста: {words}). Переводится только текст — \
+       сначала распознайте страницы (OCR), например в ABBYY FineReader, и добавьте получившуюся книгу"
+    ));
   }
   let chapters = chapters
     .into_iter()
@@ -763,6 +777,27 @@ mod tests {
       ("OEBPS/css/style.css", b"p { margin: 0 }"),
       ("OEBPS/images/pic.png", PNG),
     ])
+  }
+
+  #[test]
+  fn scans_packed_into_epub_are_reported() {
+    let opf = r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="uid">scan</dc:identifier><dc:title>Pages</dc:title></metadata>
+  <manifest><item id="p" href="pages.html" media-type="application/xhtml+xml"/></manifest>
+  <spine><itemref idref="p"/></spine>
+</package>"#;
+    let body: String = (1..=25).map(|n| format!("<p><img src=\"page-{n}.png\" alt=\"\"/></p>\n")).collect::<String>() + "<p>Printed in a small town.</p>";
+    let scan = make_zip(&[
+      ("mimetype", b"application/epub+zip"),
+      ("META-INF/container.xml", CONTAINER.as_bytes()),
+      ("OEBPS/content.opf", opf.as_bytes()),
+      ("OEBPS/pages.html", xhtml("Pages", &body).as_bytes()),
+    ]);
+    let p = parse(&scan).unwrap();
+    assert!(p.warnings.iter().any(|w| w.contains("скан") && w.contains("картинок: 25")), "{:?}", p.warnings);
+    // An ordinary book with a picture or two is not a scan.
+    assert!(!parse(&epub3()).unwrap().warnings.iter().any(|w| w.contains("скан")));
   }
 
   fn epub2() -> Vec<u8> {
