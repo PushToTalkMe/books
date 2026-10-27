@@ -57,7 +57,7 @@ try {
     await download(`${BASE}/${t.archive}`, archive);
     mkdirSync(unpacked, { recursive: true });
     // tar ships with Windows 10+, macOS and Linux.
-    execFileSync('tar', ['-xzf', archive, '-C', unpacked], { stdio: 'inherit' });
+    execFileSync('tar', ['--force-local', '-xzf', archive, '-C', unpacked], { stdio: 'inherit' });
     mkdirSync(dirname(t.to), { recursive: true });
     copyFileSync(join(unpacked, t.from), t.to);
     if (t.archive === 'pdfium-win-x64.tgz' && existsSync(join(unpacked, 'LICENSE'))) {
