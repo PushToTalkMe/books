@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../../api/commands';
 import { pickSavePath } from '../../api/dialogs';
-import type { ExportResult, JobStatus, Project } from '../../api/types';
+import type { ExportFormat, ExportResult, Format, JobStatus, Project } from '../../api/types';
 import { Icon } from '../../components/Icon';
 import { ErrorState } from '../../components/Notice';
 import { Loading } from '../../components/Spinner';
 import { Tabs, type TabItem } from '../../components/Tabs';
 import { clearProgress, useJobProgress, useProjectChanged } from '../../hooks/jobEvents';
+import { useKindle } from '../../hooks/kindle';
 import { useToast } from '../../hooks/toast';
 import { useAsync } from '../../hooks/useAsync';
 import { href, navigate, type BookTab } from '../../hooks/useRoute';
@@ -26,6 +27,7 @@ export function BookPage({ id, tab }: { id: string; tab: BookTab }) {
   const project = useAsync(() => api.projectGet(id), [id]);
   const live = useJobProgress(id);
   const toast = useToast();
+  const kindle = useKindle();
   const [busy, setBusy] = useState<BookAction | null>(null);
   const [exported, setExported] = useState<ExportResult | null>(null);
   const [visited, setVisited] = useState<ReadonlySet<BookTab>>(() => new Set([tab]));
@@ -86,25 +88,31 @@ export function BookPage({ id, tab }: { id: string; tab: BookTab }) {
     }
   }, [id, reload, toast]);
 
-  const exportBook = useCallback(async () => {
-    if (!p) return;
-    let path: string | null;
-    try {
-      path = await pickSavePath(suggestedExportName(p.fileName, p.targetLang, p.format), p.format);
-    } catch (e) {
-      toast.error(e);
-      return;
-    }
-    if (!path) return;
-    setBusy('export');
-    try {
-      setExported(await api.projectExport(id, path));
-    } catch (e) {
-      toast.error(e);
-    } finally {
-      setBusy(null);
-    }
-  }, [id, p, toast]);
+  /** Saves in the book's own format, or as `as`: "kfx" — Kindle KFX; "native" — a KFX book's own EPUB. */
+  const exportBook = useCallback(
+    async (as?: ExportFormat) => {
+      if (!p) return;
+      const target: Format = as === 'kfx' ? 'kfx' : as === 'native' && p.format === 'kfx' ? 'epub' : p.format;
+      let path: string | null;
+      try {
+        path = await pickSavePath(suggestedExportName(p.fileName, p.targetLang, target), target);
+      } catch (e) {
+        toast.error(e);
+        return;
+      }
+      if (!path) return;
+      setBusy(as ? 'export-alt' : 'export');
+      if (target === 'kfx') toast.info('Делаю KFX через calibre и Kindle Previewer — это займёт до минуты, для большой книги дольше.');
+      try {
+        setExported(await api.projectExport(id, path, as));
+      } catch (e) {
+        toast.error(e);
+      } finally {
+        setBusy(null);
+      }
+    },
+    [id, p, toast],
+  );
 
   if (!p) {
     return (
@@ -119,6 +127,14 @@ export function BookPage({ id, tab }: { id: string; tab: BookTab }) {
 
   const status: JobStatus = live?.status ?? p.status;
   const scan = p.scan !== null;
+  // KFX is made from the EPUB or FB2 that is written (a scanned EPUB becomes a text EPUB; a PDF stays a PDF).
+  const kfxFrom = p.format === 'epub' || p.format === 'fb2' || p.format === 'fb2zip';
+  const altExport =
+    p.format === 'kfx'
+      ? { label: 'Сохранить в EPUB', run: () => void exportBook('native') }
+      : kfxFrom && kindle.status?.canExport
+        ? { label: 'Сохранить в KFX', run: () => void exportBook('kfx') }
+        : null;
   // What a waiting job asks for; until the project is reloaded, the stage the job stopped after tells it.
   const waitingFor = status === 'waiting' ? (p.waiting ?? (live?.stage === 'ocr' ? 'ocr' : 'glossary')) : null;
   const view: BookTab = tab === 'pages' && !scan ? 'progress' : tab;
@@ -152,7 +168,8 @@ export function BookPage({ id, tab }: { id: string; tab: BookTab }) {
         busy={busy}
         onStart={start}
         onPause={pause}
-        onExport={exportBook}
+        onExport={() => void exportBook()}
+        altExport={altExport}
         onOpenTab={openTab}
         tab={view}
       />

@@ -348,6 +348,7 @@ pub fn ocr_layer(bytes: &[u8], env: &Env, long_side: u32) -> Result<Vec<ScanPage
       engine: "OCR-слой PDF".into(),
       blocks,
       warnings: Vec::new(),
+      marked: Vec::new(),
     });
   }
   Ok(out)

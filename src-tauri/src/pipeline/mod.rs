@@ -18,6 +18,7 @@ mod e2e;
 pub mod ocr;
 mod prompts;
 mod stages;
+pub mod structure;
 pub mod text;
 
 use crate::book::{Env, Unit, UnitKind};
@@ -680,9 +681,13 @@ async fn run_stages(ctx: &Arc<Ctx>) -> Res<Outcome> {
       continue;
     }
     match key {
-      StageKey::Ocr => {
-        ocr::recognize(ctx).await?;
-        if ctx.opts().pause_after_ocr && !was_done {
+      StageKey::Ocr => ocr::recognize(ctx).await?,
+      StageKey::Structure => {
+        structure::mark(ctx).await?;
+        // The pages are ready (read, corrected, marked): the user checks them before they become the book's text —
+        // only the first time, before any units were made of them.
+        let unbuilt = ctx.state.lock().unwrap().meta.scan_hash.is_none();
+        if ctx.opts().pause_after_ocr && !was_done && unbuilt {
           ctx.stage_end(key, StageState::Done);
           return Ok(Outcome::Waiting(StageKey::Ocr));
         }

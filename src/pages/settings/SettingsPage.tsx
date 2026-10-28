@@ -12,6 +12,7 @@ import { newId } from '../../lib/id';
 import { DeviceInfo } from './DeviceInfo';
 import { EndpointCard, type ProbeState } from './EndpointCard';
 import { GeneralSection } from './GeneralSection';
+import { KindleSection } from './KindleSection';
 import { ModelAdvice } from './ModelAdvice';
 import { OcrModelSection } from './OcrModelSection';
 import { RolesSection } from './RolesSection';
@@ -35,7 +36,7 @@ function newEndpoint(): Endpoint {
 }
 
 export function SettingsPage() {
-  const { draft, dirty, loading, error, reload, setDraft, resetDraft, save } = useSettings();
+  const { saved, draft, dirty, loading, error, reload, setDraft, resetDraft, save } = useSettings();
   const toast = useToast();
   const confirm = useConfirm();
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
@@ -174,6 +175,7 @@ export function SettingsPage() {
       <ScanSection settings={draft} onChange={(patch) => setDraft((d) => ({ ...d, ...patch }))} />
       <OcrModelSection settings={draft} onChange={(patch) => setDraft((d) => ({ ...d, ...patch }))} />
       <GeneralSection settings={draft} onChange={(patch) => setDraft((d) => ({ ...d, ...patch }))} />
+      <KindleSection settings={draft} saved={saved} onChange={(patch) => setDraft((d) => ({ ...d, ...patch }))} />
       <ModelAdvice />
       <DeviceInfo />
 

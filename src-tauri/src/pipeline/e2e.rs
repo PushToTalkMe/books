@@ -109,6 +109,14 @@ fn answer(mock: &Mock, system: &str, user: &str, image: Option<(u32, u32)>) -> S
   if system.contains("meticulous OCR engine") {
     return page_answer(image.map(|(w, _)| w.saturating_sub(400)).unwrap_or(0));
   }
+  if system.starts_with("You restore the structure of a printed book") {
+    // No printed contents in the test scan; the chapter title is named by its label.
+    if user.contains("\"contents\"") {
+      return json!({ "contents": [], "titles": [] }).to_string();
+    }
+    let label = regex::Regex::new(r"\[(\d+:\d+)\] Chapter One").unwrap().captures(user).map(|c| c[1].to_string());
+    return json!({ "headings": label.into_iter().collect::<Vec<_>>() }).to_string();
+  }
   if system.starts_with("You proofread the OCR") {
     let blocks = blocks_after(user, "# Blocks of this page", None);
     return blocks
@@ -298,6 +306,7 @@ fn setup(pause: bool) -> (Arc<Store>, String, Arc<Mock>, std::path::PathBuf) {
     pages: 0,
     waiting: None,
     scan_hash: None,
+    structure_hash: None,
   };
   let work = Work { units: vec![UnitWork::default(); book.units.len()] };
   store.create(&meta, b"not used", &book, &work, &Bible::default()).unwrap();
@@ -343,9 +352,9 @@ async fn whole_job_translates_reviews_and_finishes() {
   assert!(mock.translate_calls.load(Ordering::SeqCst) >= 2);
   let ev = events.lock().unwrap();
   assert!(ev.iter().any(|e| e == "job-progress") && ev.iter().any(|e| e == "job-log") && ev.iter().any(|e| e == "project-changed"));
-  // Recognition is for scans only.
+  // Recognition and the structure stage are for scans only.
   assert!(
-    meta.stages.iter().all(|s| s.state == StageState::Done || (s.key == StageKey::Ocr && s.state == StageState::Skipped)),
+    meta.stages.iter().all(|s| s.state == StageState::Done || (matches!(s.key, StageKey::Ocr | StageKey::Structure) && s.state == StageState::Skipped)),
     "{:?}",
     meta.stages
   );
@@ -449,6 +458,7 @@ fn setup_scan() -> (Arc<Store>, String, JobDeps, std::path::PathBuf) {
     pages: 2,
     waiting: None,
     scan_hash: None,
+    structure_hash: None,
   };
   store.create(&meta, b"pictures are cached", &BookUnits { chapters: vec![], units: vec![] }, &Work::default(), &Bible::default()).unwrap();
   for page in 0..2u32 {
@@ -490,6 +500,10 @@ async fn scans_are_recognized_checked_and_translated() {
   let gull = order.iter().position(|t| t.contains("gull")).expect("the skipped line");
   assert!(gull < order.iter().position(|t| t.starts_with("Mara")).unwrap());
   assert!(store.book(&id).unwrap().units.is_empty());
+  // The structure stage ran before the pause: the model was asked, and its answer is in the pages.
+  assert!(log.iter().any(|l| l.starts_with("Структура книги: печатного оглавления не найдено; заголовков частей и глав — 1")), "{log:#?}");
+  assert_eq!(p0.blocks.iter().find(|b| b.text == "Chapter One").map(|b| b.kind), Some(crate::book::scan::BlockKind::Heading));
+  assert_eq!(meta.structure_hash, Some(super::structure::text_fingerprint(&pages)));
 
   // Continue: the units are built and the translation runs to the end.
   run_to_end(emit, store.clone(), &id, deps).await;

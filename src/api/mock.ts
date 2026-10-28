@@ -128,7 +128,7 @@ const HOUR = 60 * MIN;
 const DAY = 24 * HOUR;
 
 let settings: Settings = empty
-  ? { endpoints: [], translator: null, reviewer: null, editor: null, recognizer: null, controlOcr: true, targetLang: 'ru', fontDir: '' }
+  ? { endpoints: [], translator: null, reviewer: null, editor: null, recognizer: null, controlOcr: true, targetLang: 'ru', fontDir: '', calibreDir: '' }
   : {
       endpoints: [
         {
@@ -175,6 +175,7 @@ let settings: Settings = empty
       controlOcr: true,
       targetLang: 'ru',
       fontDir: '',
+      calibreDir: '',
     };
 
 /** Tesseract languages the window said it can read (ocr_control_ready). */
@@ -483,6 +484,7 @@ function setStage(p: MockProject, key: StageKey, state: StageInfo['state'], done
 
 function stageTotal(p: MockProject, key: StageKey): number {
   if (key === 'ocr') return p.scan?.pages.length ?? 0;
+  if (key === 'structure') return 2;
   if (key === 'analysis' || key === 'final') return p.chapterTitles.length;
   if (key === 'glossary') return 3;
   return p.units.length;
@@ -561,8 +563,9 @@ function seedState() {
   const weather = buildScan(weatherSeed, now - 5 * HOUR);
   weather.status = 'waiting';
   weather.waiting = 'ocr';
-  weather.stage = 'ocr';
+  weather.stage = 'structure';
   setStage(weather, 'ocr', 'done');
+  setStage(weather, 'structure', 'done');
   weather.updatedAt = now - 3 * HOUR;
   addLog(weather, 5 * HOUR, 'info', 'Книга открыта: PDF из 8 страниц-картинок, текстового слоя нет');
   addLog(weather, 5 * HOUR - MIN, 'info', 'Этап «Распознавание»: модель glm-ocr, исправления — gemma3:27b, контроль — Tesseract (eng)');
@@ -590,9 +593,9 @@ function chaptersOf(p: MockProject): ChapterInfo[] {
   return list;
 }
 
-const WEIGHT: Record<StageKey, number> = { ocr: 0.15, analysis: 0.08, glossary: 0.04, translate: 0.58, review: 0.2, polish: 0.07, final: 0.03 };
+const WEIGHT: Record<StageKey, number> = { ocr: 0.15, structure: 0.02, analysis: 0.08, glossary: 0.04, translate: 0.58, review: 0.2, polish: 0.07, final: 0.03 };
 // Seconds one step of a stage takes on a real server: used for a plausible ETA.
-const STEP_SEC: Record<StageKey, number> = { ocr: 25, analysis: 45, glossary: 40, translate: 7, review: 3, polish: 3, final: 25 };
+const STEP_SEC: Record<StageKey, number> = { ocr: 25, structure: 20, analysis: 45, glossary: 40, translate: 7, review: 3, polish: 3, final: 25 };
 
 function progressOf(p: MockProject): number {
   if (p.status === 'done') return 1;
@@ -707,6 +710,8 @@ function messageOf(p: MockProject, st: StageInfo | undefined): string {
   switch (st.key) {
     case 'ocr':
       return `Страница ${Math.min(st.done + 1, st.total)} из ${st.total} · распознавание`;
+    case 'structure':
+      return st.done === 0 ? 'Структура книги: ищу оглавление' : 'Структура книги: заголовки частей и глав';
     case 'analysis':
       return `Читаю главу ${Math.min(st.done + 1, chapters)} из ${chapters}`;
     case 'glossary':
@@ -773,7 +778,6 @@ function tick(p: MockProject) {
       const page = p.scan.pages.find((pg) => pg.status === 'pending');
       if (!page) {
         completeStage(p, st);
-        afterOcr(p);
         break;
       }
       p.ocrBusy = true;
@@ -786,6 +790,16 @@ function tick(p: MockProject) {
         changed(p);
         emitProgress(p);
       });
+      break;
+    }
+    case 'structure': {
+      // The model marks the printed contents and the chapter titles; then the pages wait for the user's check.
+      st.done++;
+      if (st.done >= st.total) {
+        log(p, 'info', 'Структура книги: печатного оглавления не найдено; заголовков частей и глав — 2');
+        completeStage(p, st);
+        afterOcr(p);
+      }
       break;
     }
     case 'analysis': {
@@ -1248,22 +1262,38 @@ export const handlers: CommandHandlers = {
     await wait();
     return clone(find(id).log);
   },
-  async project_export({ id, path }) {
-    await sleep(1200);
+  async project_export({ id, path, format }) {
     const p = find(id);
+    const kfx = format === 'kfx' || (format === undefined && p.format === 'kfx');
+    await sleep(kfx ? 4000 : 1200);
     const translated = p.units.filter((u) => u.translation !== null).length;
     if (!translated) throw new Error('Пока нечего сохранять: ни один фрагмент не переведён.');
+    if (kfx && p.format === 'pdf') throw new Error('PDF в KFX не сохраняется: KFX делается из EPUB и FB2.');
     const warnings =
       p.format === 'pdf'
         ? ['Страница 14: перевод длиннее оригинала — шрифт уменьшен до 8,5 pt.', 'Страницы 3 и 47 сохранены как в оригинале (сканы).']
         : p.units.length > translated
           ? ['Непереведённые фрагменты записаны на языке оригинала.']
           : [];
+    if (kfx) warnings.push('KFX: Kindle Previewer 3 version 3.99.0 is installed. Updating to a more recent version is recommended for better conversion results');
     log(p, 'info', `Перевод сохранён: ${path}`);
     return { path, warnings, untranslated: p.units.length - translated };
   },
   async reveal_path() {
     await wait();
+  },
+  async kindle_status() {
+    await sleep(600);
+    return {
+      supported: true,
+      calibre: settings.calibreDir || 'C:\\Program Files\\Calibre2',
+      calibreVersion: '9.17.0',
+      kfxOutput: '2.22.0',
+      kfxInput: '2.34.2',
+      previewer: 'C:\\Users\\Читатель\\AppData\\Local\\Amazon\\Kindle Previewer 3\\Kindle Previewer 3.exe',
+      canExport: true,
+      canImport: true,
+    };
   },
   async scan_pages({ id }) {
     await wait();

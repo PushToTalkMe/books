@@ -14,9 +14,9 @@ import type {
   UnitStatus,
 } from '../api/types';
 
-export const FORMAT_LABEL: Record<Format, string> = { epub: 'EPUB', fb2: 'FB2', fb2zip: 'FB2.ZIP', pdf: 'PDF' };
+export const FORMAT_LABEL: Record<Format, string> = { epub: 'EPUB', fb2: 'FB2', fb2zip: 'FB2.ZIP', pdf: 'PDF', kfx: 'KFX' };
 /** File extension of the exported translation. */
-export const FORMAT_EXT: Record<Format, string> = { epub: 'epub', fb2: 'fb2', fb2zip: 'fb2.zip', pdf: 'pdf' };
+export const FORMAT_EXT: Record<Format, string> = { epub: 'epub', fb2: 'fb2', fb2zip: 'fb2.zip', pdf: 'pdf', kfx: 'kfx' };
 
 export const STATUS_LABEL: Record<JobStatus, string> = {
   idle: 'Не начат',
@@ -27,12 +27,13 @@ export const STATUS_LABEL: Record<JobStatus, string> = {
   error: 'Ошибка',
 };
 
-/** In order; 'ocr' exists only for scans. */
-export const STAGES: readonly StageKey[] = ['ocr', 'analysis', 'glossary', 'translate', 'review', 'polish', 'final'];
-export const stagesOf = (scan: boolean): readonly StageKey[] => (scan ? STAGES : STAGES.filter((s) => s !== 'ocr'));
+/** In order; 'ocr' and 'structure' exist only for scans. */
+export const STAGES: readonly StageKey[] = ['ocr', 'structure', 'analysis', 'glossary', 'translate', 'review', 'polish', 'final'];
+export const stagesOf = (scan: boolean): readonly StageKey[] => (scan ? STAGES : STAGES.filter((s) => s !== 'ocr' && s !== 'structure'));
 
 export const STAGE_LABEL: Record<StageKey, string> = {
   ocr: 'Распознавание',
+  structure: 'Структура книги',
   analysis: 'Анализ книги',
   glossary: 'Глоссарий и стиль',
   translate: 'Перевод',
@@ -43,6 +44,7 @@ export const STAGE_LABEL: Record<StageKey, string> = {
 
 export const STAGE_HINT: Record<StageKey, string> = {
   ocr: 'Модель с компьютерным зрением читает картинки страниц, встроенный Tesseract перепроверяет, текстовая модель исправляет ошибки',
+  structure: 'Текстовая модель находит напечатанное оглавление и заголовки частей и глав: по ним книга делится на главы и получает оглавление со ссылками',
   analysis: 'Чтение всей книги: краткое содержание глав, персонажи, имена и термины',
   glossary: 'Единый перевод имён и терминов, стиль и манера повествования',
   translate: 'Перевод фрагмент за фрагментом с учётом контекста книги',
@@ -138,8 +140,9 @@ export const PAGE_STATUS_LABEL: Record<PageStatus, string> = {
   checked: 'проверена',
 };
 
-export const BLOCK_KINDS: readonly BlockKind[] = ['heading', 'paragraph', 'verse', 'note', 'caption', 'header', 'pageNumber', 'picture', 'table', 'other'];
+export const BLOCK_KINDS: readonly BlockKind[] = ['heading', 'paragraph', 'verse', 'note', 'caption', 'header', 'pageNumber', 'picture', 'table', 'contents', 'other'];
 export const BLOCK_KIND_LABEL: Record<BlockKind, string> = {
+  contents: 'Оглавление',
   heading: 'Заголовок',
   paragraph: 'Абзац',
   verse: 'Стихи',

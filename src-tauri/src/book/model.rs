@@ -12,6 +12,9 @@ pub enum Format {
   /// FB2 packed in a zip archive (".fb2.zip"), written back packed the same way.
   Fb2Zip,
   Pdf,
+  /// Kindle's KFX (.kfx, .kfx-zip, .kpf, .azw8). No module reads it: calibre's KFX Input turns it into an EPUB,
+  /// which is translated, and KFX Output makes a KFX again (src-tauri/src/kindle.rs).
+  Kfx,
 }
 
 impl Format {
@@ -21,6 +24,7 @@ impl Format {
       Format::Fb2 => "fb2",
       Format::Fb2Zip => "fb2.zip",
       Format::Pdf => "pdf",
+      Format::Kfx => "kfx",
     }
   }
 }

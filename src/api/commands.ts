@@ -4,8 +4,10 @@ import type {
   Bible,
   BlockKind,
   Endpoint,
+  ExportFormat,
   ExportResult,
   Hardware,
+  KindleStatus,
   LogEntry,
   ModelPull,
   OcrControlResult,
@@ -43,7 +45,9 @@ export interface CommandMap {
   job_start: { args: { id: string }; result: void };
   job_pause: { args: { id: string }; result: void };
   project_log: { args: { id: string }; result: LogEntry[] };
-  project_export: { args: { id: string; path: string }; result: ExportResult };
+  /** format: omitted — the book's own format (KFX for a KFX book). */
+  project_export: { args: { id: string; path: string; format?: ExportFormat }; result: ExportResult };
+  kindle_status: { args: { refresh: boolean }; result: KindleStatus };
   reveal_path: { args: { path: string }; result: void };
   scan_pages: { args: { id: string }; result: ScanPageInfo[] };
   scan_page: { args: { id: string; page: number }; result: ScanPage };
@@ -104,7 +108,8 @@ export const api = {
   jobStart: (id: string) => call('job_start', { id }),
   jobPause: (id: string) => call('job_pause', { id }),
   projectLog: (id: string) => call('project_log', { id }),
-  projectExport: (id: string, path: string) => call('project_export', { id, path }),
+  projectExport: (id: string, path: string, format?: ExportFormat) => call('project_export', format ? { id, path, format } : { id, path }),
+  kindleStatus: (refresh = false) => call('kindle_status', { refresh }),
   revealPath: (path: string) => call('reveal_path', { path }),
   scanPages: (id: string) => call('scan_pages', { id }),
   scanPage: (id: string, page: number) => call('scan_page', { id, page }),

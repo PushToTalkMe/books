@@ -5,13 +5,14 @@ import type { Format } from './types';
 // On Android the dialog plugin turns extensions into MIME types, and .fb2 has none: a filter would hide FB2 files.
 // There the picker shows every file and the core rejects unsupported ones with its own message.
 
-const BOOK_FILTERS = [{ name: 'Книги', extensions: ['epub', 'fb2', 'zip', 'pdf'] }];
+const BOOK_FILTERS = [{ name: 'Книги', extensions: ['epub', 'fb2', 'zip', 'pdf', 'kfx', 'kpf', 'azw8', 'kfx-zip'] }];
 
 const SAVE_FILTER: Record<Format, { name: string; extensions: string[] }> = {
   epub: { name: 'EPUB', extensions: ['epub'] },
   fb2: { name: 'FB2', extensions: ['fb2'] },
   fb2zip: { name: 'FB2 в ZIP', extensions: ['zip'] },
   pdf: { name: 'PDF', extensions: ['pdf'] },
+  kfx: { name: 'Kindle KFX', extensions: ['kfx'] },
 };
 
 const MOCK_BOOKS = [

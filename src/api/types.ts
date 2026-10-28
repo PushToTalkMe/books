@@ -1,7 +1,27 @@
 // The contract between the interface and the Rust core (src-tauri/src/commands.rs).
 // Field names match the Rust structs (serde camelCase). Change both sides together.
 
-export type Format = 'epub' | 'fb2' | 'fb2zip' | 'pdf';
+/** kfx — Kindle's KFX: read through calibre's KFX Input (as an EPUB) and saved back with KFX Output. */
+export type Format = 'epub' | 'fb2' | 'fb2zip' | 'pdf' | 'kfx';
+
+/** How to save a translation: the book's own format, or a Kindle KFX made from it. */
+export type ExportFormat = 'native' | 'kfx';
+
+/** calibre with jhowell's KFX plugins and Kindle Previewer 3 on this computer (kindle_status). */
+export interface KindleStatus {
+  /** KFX can work here at all (not on Android). */
+  supported: boolean;
+  /** calibre's folder. */
+  calibre: string | null;
+  calibreVersion: string | null;
+  /** Plugin versions, when installed. */
+  kfxOutput: string | null;
+  kfxInput: string | null;
+  /** Kindle Previewer 3, which KFX Output drives. */
+  previewer: string | null;
+  canExport: boolean;
+  canImport: boolean;
+}
 export type UnitKind = 'heading' | 'paragraph' | 'verse' | 'note' | 'caption' | 'header' | 'toc' | 'meta';
 
 // ---------------------------------------------------------------- model servers and settings
@@ -44,6 +64,8 @@ export interface Settings {
   targetLang: string;
   /** Extra folder with .ttf/.otf fonts for typesetting PDF translations ('' — system fonts only). */
   fontDir: string;
+  /** calibre's folder for KFX ('' — found on its own). */
+  calibreDir: string;
 }
 
 export interface ProbeResult {
@@ -155,8 +177,8 @@ export interface ProjectOptions {
 }
 
 export type JobStatus = 'idle' | 'running' | 'paused' | 'waiting' | 'done' | 'error';
-/** 'ocr' exists only for scans (`ProjectSummary.scan`). */
-export type StageKey = 'ocr' | 'analysis' | 'glossary' | 'translate' | 'review' | 'polish' | 'final';
+/** 'ocr' and 'structure' exist only for scans (`ProjectSummary.scan`). */
+export type StageKey = 'ocr' | 'structure' | 'analysis' | 'glossary' | 'translate' | 'review' | 'polish' | 'final';
 
 /** A book whose pages are pictures: a PDF of scans, a PDF of scans under an invisible OCR layer, an EPUB of
  *  page images (it becomes a text EPUB when saved). */
@@ -284,7 +306,8 @@ export interface ExportResult {
 
 // ---------------------------------------------------------------- scans
 
-export type BlockKind = 'heading' | 'paragraph' | 'verse' | 'note' | 'caption' | 'header' | 'pageNumber' | 'picture' | 'table' | 'other';
+/** contents — the printed table of contents (its heading and entries): replaced by a linked one in a text EPUB. */
+export type BlockKind = 'heading' | 'paragraph' | 'verse' | 'note' | 'caption' | 'header' | 'pageNumber' | 'picture' | 'table' | 'contents' | 'other';
 export type PageStatus = 'pending' | 'recognized' | 'corrected' | 'checked';
 
 /** x0, y0, x1, y1 in pixels of the page image (`ScanPage.width` × `height`), origin top left. */

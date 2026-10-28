@@ -10,7 +10,7 @@ import { FORMAT_LABEL, SCAN_KIND_LABEL, SCAN_LABEL, SCAN_RESULT, STAGE_LABEL } f
 import { languageName } from '../../lib/languages';
 import { count, plural, W } from '../../lib/plural';
 
-export type BookAction = 'start' | 'pause' | 'export';
+export type BookAction = 'start' | 'pause' | 'export' | 'export-alt';
 
 interface Props {
   project: Project;
@@ -22,6 +22,8 @@ interface Props {
   onStart: () => void;
   onPause: () => void;
   onExport: () => void;
+  /** A second way to save (KFX for an EPUB or FB2 book, EPUB for a KFX book), when calibre allows it. */
+  altExport: { label: string; run: () => void } | null;
   onOpenTab: (tab: 'pages' | 'glossary') => void;
   /** The open tab: its own banner replaces the header's one. */
   tab: string;
@@ -45,7 +47,7 @@ function stageText(status: JobStatus, stage: Project['stage'], waitingFor: Stage
   }
 }
 
-export function BookHeader({ project: p, live, status, waitingFor, busy, onStart, onPause, onExport, onOpenTab, tab }: Props) {
+export function BookHeader({ project: p, live, status, waitingFor, busy, onStart, onPause, onExport, altExport, onOpenTab, tab }: Props) {
   const { saved: settings } = useSettings();
   const noServers = settings !== null && settings.endpoints.length === 0;
   const stage = live?.stage ?? p.stage;
@@ -122,6 +124,11 @@ export function BookHeader({ project: p, live, status, waitingFor, busy, onStart
           {canExport && (
             <Button icon="save" busy={busy === 'export'} disabled={busy !== null && busy !== 'export'} onClick={onExport}>
               Сохранить перевод
+            </Button>
+          )}
+          {altExport && p.translated > 0 && (
+            <Button icon="save" busy={busy === 'export-alt'} disabled={busy !== null && busy !== 'export-alt'} onClick={altExport.run}>
+              {altExport.label}
             </Button>
           )}
         </div>

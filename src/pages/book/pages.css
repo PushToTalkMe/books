@@ -24,6 +24,9 @@
 .k-table {
   --kc: #4a6178;
 }
+.k-contents {
+  --kc: #b8336a;
+}
 .k-other {
   --kc: #8a8a8a;
 }

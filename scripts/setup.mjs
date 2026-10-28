@@ -18,8 +18,11 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { loadEnv } from './dotenv.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+// JAVA_HOME, ANDROID_HOME, NDK_HOME from .env (npm run env) unless the environment has them.
+loadEnv();
 const WIN = process.platform === 'win32';
 /** Vite 8 needs Node 20.19+ or 22.12+. */
 const NODE_MIN = [[20, 19], [22, 12]];
@@ -167,8 +170,10 @@ async function ensureBuildTools(o) {
   if (!winget) { bad(`C++ build tools are missing: install them from ${how}, then run this again`); return false; }
   const yes = await askYes('Rust on Windows needs the Visual Studio C++ build tools (2–6 GB, asks for admin rights). Install them now with winget?', o);
   if (!yes) { bad(`C++ build tools are missing: ${how}`); return false; }
-  const okay = loud('winget', ['install', '--id', 'Microsoft.VisualStudio.2022.BuildTools', '-e', '--accept-package-agreements', '--accept-source-agreements',
-    '--override', '--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended']);
+  // The latest Build Tools (Visual Studio 2026); their "VCTools" workload brings the x64 compiler and the Windows SDK.
+  // --override replaces winget's own installer arguments, hence --wait --passive here.
+  const okay = loud('winget', ['install', '--id', 'Microsoft.VisualStudio.BuildTools', '-e', '--accept-package-agreements', '--accept-source-agreements',
+    '--override', '--wait --passive --norestart --nocache --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended']);
   if (okay && vswhere()) { ok('C++ build tools installed'); return true; }
   bad(`the build tools installer did not finish — install them from ${how}`);
   return false;

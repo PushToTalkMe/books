@@ -2,6 +2,7 @@
 
 use crate::book::scan::{self, BlockKind, PageStatus, Picture, ScanKind, ScanPage, ScanSource, TextBook};
 use crate::book::{self, Env, Format, UnitKind, WriteOptions, lang, tagged};
+use crate::kindle;
 use crate::llm::{self, Endpoint, ProbeResult};
 use crate::models;
 use crate::pipeline::control::{ControlOcr, ControlResult};
@@ -54,6 +55,14 @@ pub async fn llm_probe(endpoint: Endpoint) -> ProbeResult {
   llm::probe(&endpoint).await
 }
 
+/// calibre, the KFX plugins and Kindle Previewer on this computer. `refresh` asks calibre again instead of the
+/// answer from the last few minutes.
+#[tauri::command]
+pub async fn kindle_status(state: State<'_, AppState>, refresh: bool) -> Res<kindle::KindleStatus> {
+  let setting = state.store.settings().calibre_dir;
+  tauri::async_runtime::spawn_blocking(move || kindle::status(&setting, refresh)).await.map_err(|e| e.to_string())
+}
+
 /// The models on the server of `endpoint` and which of them read pictures.
 #[tauri::command]
 pub async fn server_models(endpoint: Endpoint) -> Res<models::ServerInfo> {
@@ -88,12 +97,16 @@ fn file_name_of(path: &str, format: Format) -> String {
   let decoded = percent_decode(path);
   let last = decoded.rsplit(['/', '\\', ':']).next().unwrap_or("").trim().to_string();
   let ext = format.extension();
-  if last.to_lowercase().ends_with(&format!(".{}", ext.rsplit('.').next().unwrap_or(ext))) {
+  let lower = last.to_lowercase();
+  if lower.ends_with(&format!(".{}", ext.rsplit('.').next().unwrap_or(ext))) || (format == Format::Kfx && KFX_EXTS.iter().any(|e| lower.ends_with(e))) {
     last
   } else {
     format!("book.{ext}")
   }
 }
+
+/// Names a KFX book comes under (all read by KFX Input).
+const KFX_EXTS: [&str; 4] = [".kfx", ".kfx-zip", ".kpf", ".azw8"];
 
 fn percent_decode(s: &str) -> String {
   let bytes = s.as_bytes();
@@ -171,7 +184,9 @@ fn meaningless(s: &str) -> bool {
 fn title_or_file(title: Option<String>, file_name: &str, format: Format) -> String {
   title.filter(|t| !meaningless(t)).unwrap_or_else(|| {
     let ext = format!(".{}", format.extension());
-    file_name.strip_suffix(&ext).unwrap_or(file_name).to_string()
+    let lower = file_name.to_lowercase();
+    let cut = if format == Format::Kfx { KFX_EXTS.iter().find(|e| lower.ends_with(*e)).map_or(0, |e| e.len()) } else { 0 };
+    if cut > 0 { file_name[..file_name.len() - cut].to_string() } else { file_name.strip_suffix(&ext).unwrap_or(file_name).to_string() }
   })
 }
 
@@ -186,14 +201,28 @@ pub async fn project_import(app: AppHandle, state: State<'_, AppState>, path: St
   let env = env(&app, &settings);
   let app2 = app.clone();
   let path2 = path.clone();
+  let calibre_dir = settings.calibre_dir.clone();
   let imported = tauri::async_runtime::spawn_blocking(move || -> Res<Imported> {
     let bytes = read_file(&app2, &path2)?;
-    let format = book::detect(&bytes).ok_or("Формат файла не распознан. Поддерживаются EPUB, FB2 (и FB2 в zip) и PDF.")?;
+    let format = book::detect(&bytes).ok_or("Формат файла не распознан. Поддерживаются EPUB, FB2 (и FB2 в zip), PDF и KFX.")?;
+    // KFX: calibre's KFX Input makes an EPUB; the EPUB is translated, and the translation is saved as KFX again.
+    let (bytes, mut notes) = if format == Format::Kfx {
+      let (epub, mut warnings) = kindle::kfx_to_epub(&calibre_dir, &bytes)?;
+      warnings.insert(0, "Книга в формате KFX: Folio переводит её EPUB-версию (calibre, KFX Input), а перевод сохранит снова в KFX (KFX Output).".into());
+      (epub, warnings)
+    } else {
+      (bytes, Vec::new())
+    };
     // Pages that are pictures are recognized first; ordinary books are parsed.
     if let Some(scan) = book::scan_info(&bytes, &env) {
       return Ok(Imported::Scan(bytes, scan, format));
     }
-    let parsed = book::parse(&bytes, &env)?;
+    let mut parsed = book::parse(&bytes, &env)?;
+    if format == Format::Kfx {
+      parsed.format = Format::Kfx;
+      notes.append(&mut parsed.warnings);
+      parsed.warnings = notes;
+    }
     Ok(Imported::Book(bytes, parsed))
   })
   .await
@@ -241,6 +270,7 @@ pub async fn project_import(app: AppHandle, state: State<'_, AppState>, path: St
     pages: 0,
     waiting: None,
     scan_hash: None,
+    structure_hash: None,
   };
   let book = BookUnits { chapters: parsed.chapters, units: parsed.units };
   let work = Work { units: vec![UnitWork::default(); book.units.len()] };
@@ -296,6 +326,7 @@ fn import_scan(store: &Store, settings: &Settings, path: &str, bytes: Vec<u8>, s
     pages: n,
     waiting: None,
     scan_hash: None,
+    structure_hash: None,
   };
   let book = BookUnits { chapters: Vec::new(), units: Vec::new() };
   store.create(&meta, &bytes, &book, &Work::default(), &Bible::default()).map_err(|e| format!("Не удалось сохранить книгу: {e}"))?;
@@ -604,14 +635,24 @@ pub struct ExportResult {
   untranslated: u32,
 }
 
+/// Saves the translation. `format`: "kfx" — a Kindle KFX (calibre's KFX Output); "native" — the book's own file
+/// (for a KFX book, its EPUB); none — the format the book came in (KFX for a KFX book).
 #[tauri::command]
-pub async fn project_export(app: AppHandle, state: State<'_, AppState>, id: String, path: String) -> Res<ExportResult> {
+pub async fn project_export(app: AppHandle, state: State<'_, AppState>, id: String, path: String, format: Option<String>) -> Res<ExportResult> {
   let store = state.store.clone();
   let meta = load_meta(&state, &id)?;
   let book_units = store.book(&id)?;
   let work = load_work(&state, &id, book_units.units.len())?;
   let source = store.source(&id)?;
-  let env = env(&app, &store.settings());
+  let settings = store.settings();
+  let env = env(&app, &settings);
+  let want_kfx = match format.as_deref() {
+    Some("kfx") => true,
+    Some("native") | Some("") => false,
+    Some(other) => return Err(format!("Неизвестный формат сохранения: {other}")),
+    None => meta.format == Format::Kfx,
+  };
+  let calibre_dir = settings.calibre_dir.clone();
   let translations: HashMap<u32, String> =
     work.units.iter().enumerate().filter_map(|(i, w)| w.text.clone().map(|t| (i as u32, t))).collect();
   let untranslated = (book_units.units.len() - translations.len()) as u32;
@@ -629,8 +670,15 @@ pub async fn project_export(app: AppHandle, state: State<'_, AppState>, id: Stri
       None => book::write(&source, &opts, &env),
     }
     .map_err(|e| format!("Не удалось собрать книгу: {e}"))?;
-    write_file(&app2, &path2, &written.bytes)?;
-    Ok(written.warnings)
+    if !want_kfx {
+      write_file(&app2, &path2, &written.bytes)?;
+      return Ok(written.warnings);
+    }
+    // KFX is made from the written book: EPUB as it is, FB2 through calibre's EPUB.
+    let written_format = book::detect(&written.bytes).unwrap_or(Format::Epub);
+    let (kfx, kfx_warnings) = kindle::book_to_kfx(&calibre_dir, &written.bytes, written_format)?;
+    write_file(&app2, &path2, &kfx)?;
+    Ok(written.warnings.into_iter().chain(kfx_warnings).collect())
   })
   .await
   .map_err(|e| e.to_string())??;
@@ -656,13 +704,24 @@ fn write_scan_book(
   env: &Env,
 ) -> Res<book::Written> {
   let pages = store.ocr(id);
-  let (_, built, mut map) = scan::build_units(&pages);
+  let (built_chapters, built, mut map) = scan::build_units(&pages);
   // The units were made from these pages; the book's title (a Meta unit) comes last.
   let title_unit = book.units.iter().rposition(|u| u.kind == UnitKind::Meta && u.id as usize >= built.len());
   let body = title_unit.unwrap_or(book.units.len());
   if built.len() != body || built.iter().zip(&book.units).any(|(a, b)| a.text != b.text) {
     return Err("страницы изменились после того, как из них собраны фрагменты — продолжите перевод, чтобы обновить их, и сохраните снова".into());
   }
+  // The same units (texts and ids), with the kinds and chapters the pages give today — a book recognized before
+  // printed tables of contents were told apart gets them too.
+  let last_chapter = built_chapters.len().saturating_sub(1) as u32;
+  let units: Vec<book::Unit> = built
+    .into_iter()
+    .chain(book.units[body..].iter().cloned().map(|mut u| {
+      u.chapter = last_chapter;
+      u
+    }))
+    .collect();
+  let book = BookUnits { chapters: built_chapters, units };
   map.resize(book.units.len(), Vec::new());
   match kind {
     ScanKind::PdfImages | ScanKind::PdfOcrLayer => book::pdf::write_scan(source, &pages, &book.units, &map, opts, env),
@@ -945,5 +1004,7 @@ mod tests {
     assert_eq!(file_name_of("content://com.android.providers.downloads.documents/document/primary%3ADownload%2Fnovel.fb2", Format::Fb2), "novel.fb2");
     assert_eq!(file_name_of("content://x/document/12345", Format::Pdf), "book.pdf");
     assert_eq!(file_name_of("/sdcard/a.fb2.zip", Format::Fb2Zip), "a.fb2.zip");
+    assert_eq!(file_name_of(r"D:\Kindle\Novel.kpf", Format::Kfx), "Novel.kpf");
+    assert_eq!(title_or_file(None, "Novel.kfx-zip", Format::Kfx), "Novel");
   }
 }

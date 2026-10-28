@@ -322,13 +322,14 @@ pub fn repair(source: &str, translation: &str) -> String {
     }
   }
 
-  // 4. What must not be lost goes back at the end.
+  // 4. What must not be lost goes back at the end (tags around the whole unit go back around it in step 5).
   let present = tag_set(&toks2);
+  let wrappers: HashSet<u32> = whole_wrappers(&src).into_iter().map(|(_, n)| n).collect();
   let mut tail: Vec<Token> = Vec::new();
   for (i, t) in src.iter().enumerate() {
     match t {
       Token::Empty(name, n) if !present.contains_key(n) => tail.push(Token::Empty(name.clone(), *n)),
-      Token::Open(name, n) if !present.contains_key(n) && (name == "a" || name == "sup") => {
+      Token::Open(name, n) if !present.contains_key(n) && !wrappers.contains(n) && (name == "a" || name == "sup") => {
         // A note reference ("1", "*", "[12]") is copied whole; a link around words is just dropped.
         let mut depth = 0;
         let mut inner: Vec<Token> = Vec::new();
@@ -360,7 +361,45 @@ pub fn repair(source: &str, translation: &str) -> String {
     }
   }
   toks2.extend(tail);
+
+  // 5. A tag around the whole unit — the link of a table-of-contents line, an italic paragraph — goes back around the
+  //    whole translation: a contents line without its link would be plain text, and the reader's navigation breaks.
+  let present = tag_set(&toks2);
+  for (name, n) in whole_wrappers(&src).into_iter().rev() {
+    if !present.contains_key(&n) {
+      toks2.insert(0, Token::Open(name.clone(), n));
+      toks2.push(Token::Close(name, n));
+    }
+  }
   render(&toks2)
+}
+
+/// The paired tags that wrap all the text of a unit, outermost first: "<a1><i2>One</i2></a1>" → a1, i2.
+fn whole_wrappers(toks: &[Token]) -> Vec<(String, u32)> {
+  let blank = |t: &Token| matches!(t, Token::Text(s) if s.trim().is_empty());
+  let mut lo = 0;
+  let mut hi = toks.len();
+  let mut out = Vec::new();
+  loop {
+    while lo < hi && blank(&toks[lo]) {
+      lo += 1;
+    }
+    while hi > lo && blank(&toks[hi - 1]) {
+      hi -= 1;
+    }
+    let (Some(Token::Open(name, n)), Some(Token::Close(_, m))) = (toks.get(lo), toks.get(hi.wrapping_sub(1))) else { break };
+    if hi - lo < 2 || n != m {
+      break;
+    }
+    // The close at the end must be this open's own: no other close of `n` in between.
+    if toks[lo + 1..hi - 1].iter().any(|t| matches!(t, Token::Close(_, k) if k == n)) {
+      break;
+    }
+    out.push((name.clone(), *n));
+    lo += 1;
+    hi -= 1;
+  }
+  out
 }
 
 #[cfg(test)]
@@ -394,13 +433,26 @@ mod tests {
   }
 
   #[test]
+  fn a_link_around_the_whole_unit_is_never_lost() {
+    // A contents line whose link the model dropped: the link comes back around the translation.
+    assert_eq!(repair("<a1>Chapter One</a1>", "Глава первая"), "<a1>Глава первая</a1>");
+    assert_eq!(repair(" <a1><i2>One</i2></a1> ", "<i2>Один</i2>"), "<a1><i2>Один</i2></a1>");
+    assert_eq!(repair("<a1><i2>One</i2></a1>", "Один"), "<a1><i2>Один</i2></a1>");
+    // A link around some words of a sentence is still just dropped.
+    assert_eq!(repair("See <a1>chapter one</a1> again", "См. главу один"), "См. главу один");
+    // Two links side by side do not wrap the whole unit.
+    assert_eq!(repair("<a1>Chapter One</a1> <a2>Chapter Two</a2>", "Глава один, глава два"), "Глава один, глава два");
+  }
+
+  #[test]
   fn repair_always_gives_valid_text() {
     let src = "A <i1>b</i1> c<a2>1</a2><x3/>";
     // The lost italic stays lost; the note reference and the image come back.
     let fixed = repair(src, "А <i1>б в");
     assert_eq!(fixed, "А б в<a2>1</a2><x3/>");
+    // The crossed pair is dropped; the italic around the whole unit then comes back around everything.
     let crossed = repair("<i1>a <b2>b</b2></i1>", "<i1>а <b2>б</i1></b2>");
-    assert_eq!(crossed, "а <b2>б</b2>");
+    assert_eq!(crossed, "<i1>а <b2>б</b2></i1>");
     let unknown = repair("<i1>a</i1>", "<i1>а</i1><i7>x</i7>");
     assert_eq!(unknown, "<i1>а</i1>x");
   }

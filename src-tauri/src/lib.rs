@@ -1,6 +1,7 @@
 mod book;
 mod commands;
 mod hardware;
+mod kindle;
 mod llm;
 mod models;
 mod pipeline;
@@ -25,6 +26,7 @@ pub fn run() {
       commands::settings_get,
       commands::settings_save,
       commands::llm_probe,
+      commands::kindle_status,
       commands::server_models,
       commands::model_pull,
       commands::model_pull_cancel,
@@ -64,6 +66,17 @@ pub fn run() {
         if meta.status == JobStatus::Running {
           meta.status = JobStatus::Paused;
           let _ = store.save_meta(&meta);
+        } else if meta.status == JobStatus::Done
+          && meta.scan.is_some()
+          && meta.structure_hash.is_none()
+          && meta.stage(project::StageKey::Structure).is_none()
+        {
+          // A scan finished before the structure stage existed: "Продолжить" marks its chapters and contents
+          // (headings that change are translated again, the rest of the work stays).
+          meta.status = JobStatus::Paused;
+          let _ = store.save_meta(&meta);
+          let text = "Появился этап «Структура книги»: нажмите «Продолжить» — модель разметит главы и оглавление скана, изменившиеся заголовки переведутся заново, остальной перевод сохранится. Затем сохраните книгу ещё раз.";
+          store.log(&meta.id, &project::LogEntry { time: project::now_ms(), level: "info".into(), text: text.into() });
         }
       }
       app.manage(AppState {

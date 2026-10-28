@@ -956,6 +956,8 @@ enum Block {
   Caption(String),
   /// A picture (index into the media) and the caption right after it.
   Figure(usize, Option<String>),
+  /// Where the printed table of contents was: the book's own contents with links to its chapters.
+  Contents,
 }
 
 /// The source EPUB's cover picture: the manifest item marked "cover-image" (EPUB 3) or the one `<meta name="cover">`
@@ -1084,7 +1086,35 @@ fn xhtml_page(lang: &str, title: &str, body_attrs: &str, body: &str) -> String {
   )
 }
 
-fn chapter_body(blocks: &[Block], notes: &[String], media: &[Media], lang: &str) -> String {
+/// The heading of a contents page in the book's language.
+fn contents_default(lang: &str) -> &'static str {
+  match lang.split(['-', '_']).next().unwrap_or("").to_ascii_lowercase().as_str() {
+    "ru" => "Содержание",
+    "uk" => "Зміст",
+    "be" => "Змест",
+    "bg" => "Съдържание",
+    "sr" => "Садржај",
+    "de" => "Inhalt",
+    "fr" => "Table des matières",
+    "es" => "Índice",
+    "pt" => "Sumário",
+    "it" => "Indice",
+    "pl" => "Spis treści",
+    "cs" | "sk" => "Obsah",
+    "nl" => "Inhoud",
+    "sv" => "Innehåll",
+    "da" => "Indhold",
+    "nb" | "nn" | "no" => "Innhold",
+    "fi" => "Sisällys",
+    "hu" => "Tartalom",
+    "tr" => "İçindekiler",
+    "zh" => "目录",
+    "ja" => "目次",
+    _ => "Contents",
+  }
+}
+
+fn chapter_body(blocks: &[Block], notes: &[String], media: &[Media], lang: &str, contents: &str) -> String {
   let mut out = String::new();
   let mut poem = false;
   for b in blocks {
@@ -1105,6 +1135,7 @@ fn chapter_body(blocks: &[Block], notes: &[String], media: &[Media], lang: &str)
         }
         out.push_str("</div>\n");
       }
+      Block::Contents => out.push_str(contents),
     }
   }
   if poem {
@@ -1211,6 +1242,10 @@ p.note { text-align: left; text-indent: 0; margin: 0 0 0.5em; }
 
 body.cover, div.cover { margin: 0; padding: 0; text-align: center; }
 div.cover svg, div.cover img { max-width: 100%; max-height: 100%; }
+
+div.contents { margin: 1em 0 2em; }
+p.toc-entry { text-align: left; text-indent: -1em; padding-left: 1em; margin: 0 0 0.45em; }
+p.toc-entry a { text-decoration: none; color: inherit; }
 "#;
 
 /// A random (version 4) UUID.
@@ -1333,12 +1368,27 @@ pub fn write_text_book(source: &[u8], book: &TextBook) -> Result<Written, String
     let chosen = xml::translation(book.translations, u.id).unwrap_or(&u.text);
     tagged::collapse_space(tagged::repair(&u.text, chosen).trim())
   };
-  let mut pages: Vec<(String, String)> = Vec::new(); // (label, body)
+  // (label, blocks, notes) of each page; the bodies are made once every page's label is known (a contents page
+  // links to all of them).
+  let mut drafts: Vec<(String, Vec<Block>, Vec<String>)> = Vec::new();
+  // The translated heading of the printed table of contents, when the book had one.
+  let mut contents_heading: Option<String> = None;
   for c in 0..nch {
     let mut blocks: Vec<Block> = at_start[c].iter().map(|&m| Block::Figure(m, None)).collect();
     let mut notes = Vec::new();
     let mut headings = 0;
     for u in &per_chapter[c] {
+      if u.kind == UnitKind::Toc {
+        // The printed contents' entries are not kept (their page numbers mean nothing here): the book's own linked
+        // contents stand in their place, under the translated heading.
+        if !blocks.iter().any(|b| matches!(b, Block::Contents)) {
+          blocks.push(Block::Contents);
+        }
+        if contents_heading.is_none() && super::scan::contents_title(&u.text) {
+          contents_heading = Some(tagged::plain(&written(u)).trim().to_string()).filter(|t| !t.is_empty());
+        }
+        continue;
+      }
       let html = inline_html(&written(u));
       match u.kind {
         UnitKind::Heading => {
@@ -1357,7 +1407,7 @@ pub fn write_text_book(source: &[u8], book: &TextBook) -> Result<Written, String
           }
         }
         UnitKind::Note => notes.push(html),
-        // Running heads, tables of contents and metadata are not part of the text.
+        // Running heads and metadata are not part of the text.
         UnitKind::Header | UnitKind::Toc | UnitKind::Meta => {}
       }
       if let Some(ms) = after.get(&u.id) {
@@ -1368,20 +1418,40 @@ pub fn write_text_book(source: &[u8], book: &TextBook) -> Result<Written, String
     if blocks.is_empty() && notes.is_empty() {
       continue;
     }
+    let only_contents = notes.is_empty() && blocks.iter().all(|b| matches!(b, Block::Contents));
     let given = book.chapters.get(c).map_or("", |ch| ch.title.as_str());
-    let mut label = chapter_label(given, &per_chapter[c], &written);
-    if label.is_empty() {
-      label = (pages.len() + 1).to_string();
+    let mut label = if only_contents { String::new() } else { chapter_label(given, &per_chapter[c], &written) };
+    if only_contents {
+      label = contents_heading.clone().unwrap_or_else(|| contents_default(&lang).to_string());
     }
-    pages.push((label, chapter_body(&blocks, &notes, &media, &lang)));
+    if label.is_empty() {
+      label = (drafts.len() + 1).to_string();
+    }
+    drafts.push((label, blocks, notes));
   }
+  let file = |k: usize| format!("chapter-{:03}.xhtml", k + 1);
+  let contents_title = contents_heading.unwrap_or_else(|| contents_default(&lang).to_string());
+  let is_contents = |blocks: &[Block], notes: &[String]| notes.is_empty() && !blocks.is_empty() && blocks.iter().all(|b| matches!(b, Block::Contents));
+  // The page that holds the contents (for Kindle's "Go to → Contents") and the first page of the text.
+  let contents_page = drafts.iter().position(|(_, b, _)| b.iter().any(|x| matches!(x, Block::Contents)));
+  let body_start = drafts.iter().position(|(_, b, n)| !is_contents(b, n)).unwrap_or(0);
+  let contents_html = {
+    let entries: String = drafts
+      .iter()
+      .enumerate()
+      .filter(|(_, (_, b, n))| !is_contents(b, n))
+      .map(|(k, (label, _, _))| format!("<p class=\"toc-entry\"><a href=\"{}\">{}</a></p>\n", file(k), esc(label)))
+      .collect();
+    format!("<div class=\"contents\">\n<h2 class=\"contents-title\">{}</h2>\n{entries}</div>\n", esc(&contents_title))
+  };
+  let mut pages: Vec<(String, String)> =
+    drafts.iter().map(|(label, blocks, notes)| (label.clone(), chapter_body(blocks, notes, &media, &lang, &contents_html))).collect();
   if pages.is_empty() {
     pages.push((title.clone(), format!("<h1>{}</h1>\n", esc(&title))));
   }
 
   // The package.
   let uid = format!("urn:uuid:{}", new_uuid());
-  let file = |k: usize| format!("chapter-{:03}.xhtml", k + 1);
   let mut manifest = String::new();
   let mut spine = String::new();
   manifest.push_str("    <item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/>\n");
@@ -1441,16 +1511,17 @@ pub fn write_text_book(source: &[u8], book: &TextBook) -> Result<Written, String
   if cover.is_some() {
     meta.push_str("    <meta name=\"cover\" content=\"cover-image\"/>\n");
   }
-  let guide = if cover.is_some() {
-    format!(
-      "  <guide>\n    <reference type=\"cover\" title=\"{t}\" href=\"cover.xhtml\"/>\n    <reference type=\"text\" title=\"{t}\" \
-       href=\"{}\"/>\n  </guide>\n",
-      file(0),
-      t = esc(&title)
-    )
-  } else {
-    String::new()
-  };
+  // Where the cover, the contents and the text begin — readers (Kindle among them) use these to open the book and
+  // for "Go to".
+  let body_start = body_start.min(pages.len() - 1);
+  let mut guide = String::from("  <guide>\n");
+  if cover.is_some() {
+    guide.push_str(&format!("    <reference type=\"cover\" title=\"{}\" href=\"cover.xhtml\"/>\n", esc(&title)));
+  }
+  if let Some(k) = contents_page {
+    guide.push_str(&format!("    <reference type=\"toc\" title=\"{}\" href=\"{}\"/>\n", esc(&contents_title), file(k)));
+  }
+  guide.push_str(&format!("    <reference type=\"text\" title=\"{}\" href=\"{}\"/>\n  </guide>\n", esc(&title), file(body_start)));
   let opf = format!(
     "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" \
      unique-identifier=\"bookid\" xml:lang=\"{l}\">\n  <metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\n{meta}  \
@@ -1459,7 +1530,23 @@ pub fn write_text_book(source: &[u8], book: &TextBook) -> Result<Written, String
   );
   let toc_items: String =
     pages.iter().enumerate().map(|(k, (label, _))| format!("<li><a href=\"{}\">{}</a></li>\n", file(k), esc(label))).collect();
-  let nav = xhtml_page(&lang, &title, "", &format!("<nav epub:type=\"toc\" id=\"toc\">\n<ol>\n{toc_items}</ol>\n</nav>\n"));
+  let mut landmarks = String::new();
+  if cover.is_some() {
+    landmarks.push_str(&format!("<li><a epub:type=\"cover\" href=\"cover.xhtml\">{}</a></li>\n", esc(&title)));
+  }
+  if let Some(k) = contents_page {
+    landmarks.push_str(&format!("<li><a epub:type=\"toc\" href=\"{}\">{}</a></li>\n", file(k), esc(&contents_title)));
+  }
+  landmarks.push_str(&format!("<li><a epub:type=\"bodymatter\" href=\"{}\">{}</a></li>\n", file(body_start), esc(&pages[body_start].0)));
+  let nav = xhtml_page(
+    &lang,
+    &title,
+    "",
+    &format!(
+      "<nav epub:type=\"toc\" id=\"toc\">\n<h1>{}</h1>\n<ol>\n{toc_items}</ol>\n</nav>\n<nav epub:type=\"landmarks\" id=\"landmarks\" hidden=\"\">\n<ol>\n{landmarks}</ol>\n</nav>\n",
+      esc(&contents_title)
+    ),
+  );
   let points: String = pages
     .iter()
     .enumerate()
@@ -2171,6 +2258,43 @@ mod tests {
   }
 
   #[test]
+  fn printed_contents_become_linked_contents() {
+    let s = scan_epub();
+    use UnitKind::*;
+    let chapters = vec![Chapter { title: "Начало".into() }, Chapter { title: "Chapter One".into() }, Chapter { title: "Chapter Two".into() }];
+    let units = vec![
+      unit(0, 0, Toc, "Contents"),
+      unit(1, 0, Toc, "Chapter One ........ 3"),
+      unit(2, 0, Toc, "Chapter Two ........ 9"),
+      unit(3, 1, Heading, "Chapter One"),
+      unit(4, 1, Paragraph, "The lamp was lit."),
+      unit(5, 2, Heading, "Chapter Two"),
+      unit(6, 2, Paragraph, "The storm came."),
+    ];
+    let translations: HashMap<u32, String> =
+      [(0, "Содержание"), (1, "Глава первая ........ 3"), (3, "Глава первая"), (5, "Глава вторая")].into_iter().map(|(k, v)| (k, v.to_string())).collect();
+    let book = TextBook { title: "Маяк".into(), authors: vec![], language: "ru".into(), chapters: &chapters, units: &units, translations: &translations, pictures: vec![] };
+    let out = write_text_book(&s.epub, &book).unwrap();
+    // Where the printed contents were: the book's own, linked, without the paper page numbers.
+    let first = entry(&out.bytes, "OEBPS/chapter-001.xhtml");
+    assert!(first.contains(
+      "<div class=\"contents\">\n<h2 class=\"contents-title\">Содержание</h2>\n<p class=\"toc-entry\"><a href=\"chapter-002.xhtml\">Глава первая</a></p>\n\
+       <p class=\"toc-entry\"><a href=\"chapter-003.xhtml\">Глава вторая</a></p>\n</div>\n"
+    ), "{first}");
+    assert!(!first.contains("........"));
+    // The navigation knows the contents and where the text begins (Kindle's "Go to").
+    let nav = entry(&out.bytes, "OEBPS/nav.xhtml");
+    assert!(nav.contains("<a epub:type=\"toc\" href=\"chapter-001.xhtml\">Содержание</a>"), "{nav}");
+    assert!(nav.contains("<a epub:type=\"bodymatter\" href=\"chapter-002.xhtml\">Глава первая</a>"));
+    assert!(nav.contains("<li><a href=\"chapter-003.xhtml\">Глава вторая</a></li>"));
+    let opf = entry(&out.bytes, "OEBPS/content.opf");
+    assert!(opf.contains("<reference type=\"toc\" title=\"Содержание\" href=\"chapter-001.xhtml\"/>"));
+    assert!(opf.contains("<reference type=\"text\" title=\"Маяк\" href=\"chapter-002.xhtml\"/>"));
+    let ncx = entry(&out.bytes, "OEBPS/toc.ncx");
+    assert!(ncx.contains("<navLabel><text>Содержание</text></navLabel><content src=\"chapter-001.xhtml\"/>"));
+  }
+
+  #[test]
   fn text_book_from_a_scan() {
     let s = scan_epub();
     let chapters = vec![Chapter { title: "Chapter One".into() }, Chapter { title: "Chapter Two. The Return".into() }];
@@ -2333,8 +2457,12 @@ mod tests {
         (1, Paragraph, "Nobody spoke of it again."),
         (1, Heading, "Примечания"),
         (1, Note, "2 Написано карандашом."),
+        // nav.xhtml: its heading, the chapters, the landmarks (cover, where the text begins); then the NCX.
+        (2, Toc, "Содержание"),
         (2, Toc, "Глава первая"),
         (2, Toc, "Глава вторая. Возвращение"),
+        (2, Toc, "Морские зарисовки"),
+        (2, Toc, "Глава первая"),
         (2, Toc, "Глава первая"),
         (2, Toc, "Глава вторая. Возвращение"),
         (2, Meta, "Морские зарисовки"),

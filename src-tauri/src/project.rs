@@ -28,6 +28,9 @@ pub struct Settings {
   pub target_lang: String,
   #[serde(default)]
   pub font_dir: String,
+  /// calibre's folder (with calibre-debug) for KFX; '' — found on its own.
+  #[serde(default)]
+  pub calibre_dir: String,
 }
 
 fn default_target() -> String {
@@ -49,6 +52,7 @@ impl Default for Settings {
       control_ocr: true,
       target_lang: default_target(),
       font_dir: String::new(),
+      calibre_dir: String::new(),
     }
   }
 }
@@ -122,6 +126,8 @@ pub enum JobStatus {
 pub enum StageKey {
   /// Scans only: reading the page pictures.
   Ocr,
+  /// Scans only: the text model marks the printed table of contents and the chapter titles.
+  Structure,
   Analysis,
   Glossary,
   Translate,
@@ -131,8 +137,9 @@ pub enum StageKey {
 }
 
 impl StageKey {
-  pub const ALL: [StageKey; 7] = [
+  pub const ALL: [StageKey; 8] = [
     StageKey::Ocr,
+    StageKey::Structure,
     StageKey::Analysis,
     StageKey::Glossary,
     StageKey::Translate,
@@ -145,6 +152,7 @@ impl StageKey {
   pub fn weight(self) -> f64 {
     match self {
       StageKey::Ocr => 0.3,
+      StageKey::Structure => 0.03,
       StageKey::Analysis => 0.14,
       StageKey::Glossary => 0.04,
       StageKey::Translate => 0.46,
@@ -211,6 +219,9 @@ pub struct ProjectMeta {
   /// Fingerprint of the recognized pages the current units were built from.
   #[serde(default)]
   pub scan_hash: Option<u64>,
+  /// Fingerprint of the pages' text the structure stage last marked (it marks again when the text changes).
+  #[serde(default)]
+  pub structure_hash: Option<u64>,
 }
 
 impl ProjectMeta {
@@ -228,7 +239,7 @@ impl ProjectMeta {
   pub fn enabled(&self, key: StageKey) -> bool {
     let o = &self.options;
     match key {
-      StageKey::Ocr => self.scan.is_some(),
+      StageKey::Ocr | StageKey::Structure => self.scan.is_some(),
       StageKey::Analysis | StageKey::Glossary => o.analysis,
       StageKey::Translate => true,
       StageKey::Review => o.review,

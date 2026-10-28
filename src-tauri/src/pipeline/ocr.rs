@@ -59,8 +59,9 @@ const JSON_SYSTEM: &str = "You are a meticulous OCR engine for printed book page
 
 fn json_user() -> String {
   r#"Read this book page and answer with JSON only:
-{"blocks":[{"type":"heading|paragraph|verse|note|caption|header|page_number|picture|table","bbox":[x0,y0,x1,y1],"text":"..."}]}
+{"blocks":[{"type":"heading|paragraph|verse|note|caption|header|page_number|picture|table|contents","bbox":[x0,y0,x1,y1],"text":"..."}]}
 - One block per heading, paragraph, stanza of verse, footnote, caption, table, running head (header or footer), page number and picture, in reading order (columns left to right, footnotes last).
+- On a page of the book's table of contents, its heading and each of its entries (a title with its page number) are blocks of type "contents".
 - bbox: the block's box, coordinates from 0 to 1000 relative to the image (x from the left edge, y from the top edge).
 - text: exactly as printed. Join words hyphenated at line ends; join the lines of a paragraph with spaces; in verse keep each line on its own line ("\n"). Mark italics as *…*, bold as **…**, superscript note marks as ^1^. A picture has empty text."#
     .to_string()
@@ -87,6 +88,7 @@ fn kind_of(s: &str) -> BlockKind {
     "page_number" | "pagenumber" | "number" => BlockKind::PageNumber,
     "picture" | "image" | "figure" | "illustration" | "photo" => BlockKind::Picture,
     "table" => BlockKind::Table,
+    "contents" | "toc" | "table_of_contents" | "contents_entry" | "toc_entry" => BlockKind::Contents,
     _ => BlockKind::Other,
   }
 }
@@ -624,7 +626,7 @@ fn fuse(index: u32, img: &PageImage, reads: Option<Vec<Read>>, control: Option<C
   if blocks.iter().any(|b| b.flags.iter().any(|f| f == FLAG_NO_BOX)) {
     warnings.push("У части текста нет места на странице: в PDF такие фрагменты останутся в оригинале".into());
   }
-  ScanPage { index, width: w, height: h, status: PageStatus::Recognized, engine: engine.to_string(), blocks, warnings }
+  ScanPage { index, width: w, height: h, status: PageStatus::Recognized, engine: engine.to_string(), blocks, warnings, marked: Vec::new() }
 }
 
 // ---------------------------------------------------------------- the stage
@@ -810,7 +812,7 @@ async fn correct_page(ctx: &Arc<Ctx>, page: &ScanPage, before: &str, book: &str,
     }
   };
   // Models echo the block's kind label now and then ("(paragraph) The text…").
-  let label = regex::Regex::new(r"^\s*\((heading|paragraph|verse|note|caption|header|table|other)\)\s*").unwrap();
+  let label = regex::Regex::new(r"^\s*\((heading|paragraph|verse|note|caption|header|table|other|contents)\)\s*").unwrap();
   let mut out = Vec::new();
   for (n, b) in blocks.iter().enumerate() {
     let Some(new) = answer.get(&(n + 1)) else { continue };

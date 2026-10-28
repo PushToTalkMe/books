@@ -29,6 +29,10 @@ pub fn detect(bytes: &[u8]) -> Option<Format> {
   if bytes.starts_with(b"%PDF") || bytes[..bytes.len().min(1024)].windows(5).any(|w| w == b"%PDF-") {
     return Some(Format::Pdf);
   }
+  // A KFX container (.kfx, .azw8).
+  if bytes.starts_with(b"CONT") {
+    return Some(Format::Kfx);
+  }
   if bytes.starts_with(b"PK\x03\x04") {
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
     if zip.by_name("META-INF/container.xml").is_ok() {
@@ -43,6 +47,10 @@ pub fn detect(bytes: &[u8]) -> Option<Format> {
     }
     if zip.file_names().any(|n| n.is_ok_and(|n| n.to_lowercase().ends_with(".fb2"))) {
       return Some(Format::Fb2Zip);
+    }
+    // KFX-ZIP (the .kfx pieces of a book) and KPF (Kindle Create's package with book.kdf).
+    if zip.file_names().any(|n| n.is_ok_and(|n| [".kfx", ".kdf", ".kcb"].iter().any(|e| n.to_lowercase().ends_with(e)))) {
+      return Some(Format::Kfx);
     }
     return None;
   }
@@ -67,9 +75,13 @@ pub fn parse(bytes: &[u8], env: &Env) -> Result<Parsed, String> {
     Some(Format::Fb2) => fb2::parse(bytes),
     Some(Format::Fb2Zip) => fb2::parse_zip(bytes),
     Some(Format::Pdf) => pdf::parse(bytes, env),
+    Some(Format::Kfx) => Err(KFX_NEEDS_CALIBRE.into()),
     None => Err("unknown-format".into()),
   }
 }
+
+/// KFX is read and written through calibre (src-tauri/src/kindle.rs), never by a module here.
+pub const KFX_NEEDS_CALIBRE: &str = "kfx-needs-calibre";
 
 /// Whether the file is a scan — pages as pictures — and what kind (see `scan`).
 pub fn scan_info(bytes: &[u8], env: &Env) -> Option<scan::ScanSource> {
@@ -86,6 +98,7 @@ pub fn write(bytes: &[u8], opts: &WriteOptions, env: &Env) -> Result<Written, St
     Some(Format::Fb2) => fb2::write(bytes, opts),
     Some(Format::Fb2Zip) => fb2::write_zip(bytes, opts),
     Some(Format::Pdf) => pdf::write(bytes, opts, env),
+    Some(Format::Kfx) => Err(KFX_NEEDS_CALIBRE.into()),
     None => Err("unknown-format".into()),
   }
 }

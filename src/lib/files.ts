@@ -9,7 +9,7 @@ export function baseName(fileName: string): string {
   } catch {
     // not URI-encoded
   }
-  return name.replace(/\.(fb2\.zip|epub|fb2|zip|pdf)$/i, '') || name;
+  return name.replace(/\.(fb2\.zip|kfx-zip|epub|fb2|zip|pdf|kfx|kpf|azw8)$/i, '') || name;
 }
 
 /** «<original base>.<targetLang>.<ext>», e.g. «The Lighthouse.ru.epub». */

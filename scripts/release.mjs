@@ -14,8 +14,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { loadEnv } from './dotenv.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+// JAVA_HOME, ANDROID_HOME, NDK_HOME… from .env (npm run env) unless the environment has them.
+loadEnv();
 const RELEASE = path.join(ROOT, 'release');
 const { version } = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
 const NAME = `folio-${version}`;

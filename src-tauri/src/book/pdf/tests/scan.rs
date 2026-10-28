@@ -281,7 +281,7 @@ fn rotated_scan_page() {
     line_height: Some(36.0),
     align: Some("left".into()),
   };
-  let pages = vec![ScanPage { index: 0, width: 900, height: 600, status: PageStatus::Corrected, engine: "test".into(), blocks: vec![block], warnings: vec![] }];
+  let pages = vec![ScanPage { index: 0, width: 900, height: 600, status: PageStatus::Corrected, engine: "test".into(), blocks: vec![block], ..Default::default() }];
   let (_, units, map) = build_units(&pages);
   let translations: HashMap<u32, String> = units.iter().map(|u| (u.id, fake(&u.text))).collect();
   let opts = WriteOptions { translations: &translations, source_lang: "en", target_lang: "ru" };

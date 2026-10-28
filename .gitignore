@@ -5,6 +5,7 @@ public/tessdata/
 .vite/
 .env
 .env.*
+!.env.example
 *.log
 docs/*.jks
 *.keystore

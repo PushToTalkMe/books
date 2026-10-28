@@ -247,6 +247,32 @@
   }
 }
 
+/* Kindle */
+
+.kindle-specs {
+  margin-bottom: 8px;
+}
+
+.kindle-row {
+  display: contents;
+}
+
+.kindle-ok {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+
+.kindle-ok .icon {
+  color: var(--ok);
+  flex-shrink: 0;
+}
+
+.kindle-summary {
+  margin-bottom: 16px;
+}
+
 /* advice */
 
 .advice-table-wrap {
